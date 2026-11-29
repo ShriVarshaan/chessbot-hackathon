@@ -204,3 +204,167 @@ def test_drvfs_guard(tmp_path, monkeypatch):
     assert not (tmp_path / "r").exists()
     monkeypatch.undo()
     Store(tmp_path / "ok", allow_drvfs=True).close()
+
+
+# ---- fix round 1
+
+def _game_pgn(i):
+    return ('[Event "t"]\n[White "a"]\n[Black "b"]\n[Result "1-0"]\n'
+            f'[Round "{i}"]\n\n1. e4 e5 1-0\n')
+
+
+def test_concurrent_record_different_games_all_games_parses(tmp_path):
+    import chess.pgn
+    import io
+    n = 12
+    s = Store(tmp_path)
+    s.add_games([spec("G%02d-G1" % i) for i in range(n)])
+    stores = [Store(tmp_path) for _ in range(n)]
+    errs = []
+
+    def run(i):
+        try:
+            stores[i].record_result(result("G%02d-G1" % i), _game_pgn(i), {"i": i})
+        except Exception as e:  # pragma: no cover
+            errs.append(e)
+    ths = [threading.Thread(target=run, args=(i,)) for i in range(n)]
+    [t.start() for t in ths]
+    [t.join() for t in ths]
+    assert errs == []
+    text = (tmp_path / "all_games.pgn").read_text()
+    stream = io.StringIO(text)
+    games = []
+    while (g := chess.pgn.read_game(stream)) is not None:
+        games.append(g)
+    assert len(games) == n
+    assert len(s.results()) == n
+
+
+def test_concurrent_record_same_game_exactly_one_wins(tmp_path):
+    s1, s2 = Store(tmp_path), Store(tmp_path)
+    s1.add_games([spec("G1-G1")])
+    outcomes = []
+    bar = threading.Barrier(2)
+
+    def run(st):
+        bar.wait()
+        try:
+            st.record_result(result("G1-G1"), "p\n", {})
+            outcomes.append("ok")
+        except StoreError:
+            outcomes.append("err")
+    ths = [threading.Thread(target=run, args=(x,)) for x in (s1, s2)]
+    [t.start() for t in ths]
+    [t.join() for t in ths]
+    assert sorted(outcomes) == ["err", "ok"]
+    assert len(s1.results(include_void=True)) == 1
+
+
+def test_db_record_rechecks_done_across_stores(tmp_path):
+    a, b = Store(tmp_path), Store(tmp_path)
+    a.add_games([spec("G1-G1")])
+    a.record_result(result("G1-G1"), "p\n", {})
+    with pytest.raises(StoreError):
+        b._db_record(result("G1-G1"))
+
+
+def test_illegal_transitions_raise(tmp_path):
+    s = Store(tmp_path)
+    s.add_games([spec("G1-G1")])
+    with pytest.raises(StoreError):
+        s.void_game("G1-G1", "x")          # queued
+    with pytest.raises(StoreError):
+        s.requeue("G1-G1")                 # queued
+    s.claim_next()
+    with pytest.raises(StoreError):
+        s.requeue("G1-G1")                 # running
+    with pytest.raises(StoreError):
+        s.void_game("G1-G1", "x")          # running
+    s.record_result(result("G1-G1"), "p\n", {})
+    with pytest.raises(StoreError):
+        s.mark_running("G1-G1")            # done
+    with pytest.raises(StoreError):
+        s.mark_aborted("G1-G1", "x")       # done
+    with pytest.raises(StoreError):
+        s.requeue("G1-G1")                 # done
+    s.void_game("G1-G1", "x")
+    with pytest.raises(StoreError):
+        s.void_game("G1-G1", "x")          # already void
+    with pytest.raises(StoreError):
+        s.mark_running("G1-G1")            # void
+    with pytest.raises(StoreError):
+        s.mark_aborted("G1-G1", "x")       # void
+    with pytest.raises(StoreError):
+        s.mark_running("nope")
+    with pytest.raises(StoreError):
+        s.mark_aborted("nope", "x")
+
+
+def test_void_allowed_from_needs_admin(tmp_path):
+    s = Store(tmp_path)
+    s.add_games([spec("G1-G1")])
+    for _ in range(3):
+        s.claim_next()
+        st = s.mark_aborted("G1-G1", "x")
+    assert st is GameStatus.NEEDS_ADMIN
+    s.void_game("G1-G1", "give up")
+    assert s.games()[0][1] is GameStatus.VOID
+
+
+def test_add_team_upsert_keeps_snapshot_and_dq(tmp_path):
+    s = Store(tmp_path)
+    s.add_team(Team("a", "Alpha", 1))
+    s.set_snapshot("a", "/snap/a")
+    s.set_disqualified("a", "bad")
+    s.add_team(Team("a", "Alpha v2", 5))
+    assert s.teams()[0] == Team("a", "Alpha v2", 5, "/snap/a")
+    assert s.disqualified() == {"a": "bad"}
+
+
+def test_unknown_team_and_bad_limit(tmp_path):
+    s = Store(tmp_path)
+    with pytest.raises(StoreError):
+        s.set_snapshot("zz", "/x")
+    with pytest.raises(StoreError):
+        s.set_disqualified("zz", "r")
+    with pytest.raises(ValueError):
+        s.claim_next(0)
+
+
+def test_rerecord_after_void_archives_old_files(tmp_path):
+    s = Store(tmp_path)
+    s.add_games([spec("G1-G1")])
+    s.record_result(result("G1-G1", "1-0"), "old\n", {"v": "old"})
+    s.void_game("G1-G1", "rerun")
+    s.requeue("G1-G1")
+    s.record_result(result("G1-G1", "0-1"), "new\n", {"v": "new"})
+    assert (tmp_path / "pgn" / "G1-G1.v1.pgn").read_text() == "old\n"
+    assert '"old"' in (tmp_path / "games" / "G1-G1.v1.json").read_text()
+    assert (tmp_path / "pgn" / "G1-G1.pgn").read_text() == "new\n"
+
+
+def test_crash_after_pgn_append_before_detail_json(tmp_path, monkeypatch):
+    import arena.store as st
+    s = Store(tmp_path)
+    s.add_games([spec("G1-G1")])
+    s.claim_next()
+    (tmp_path / "games" / "G1-G1.json.99.1.tmp").write_text("stale")
+    real = st._atomic_write
+
+    def flaky(path, text):
+        if path.parent.name == "games":
+            raise RuntimeError("crash")
+        real(path, text)
+    monkeypatch.setattr(st, "_atomic_write", flaky)
+    with pytest.raises(RuntimeError):
+        s.record_result(result("G1-G1"), "first\n", {"v": 1})
+    monkeypatch.undo()
+    assert "first" in (tmp_path / "all_games.pgn").read_text()
+    s.close()
+    s2 = Store(tmp_path)
+    assert s2.results() == []
+    assert s2.requeue_running() == 1
+    s2.claim_next()
+    s2.record_result(result("G1-G1"), "second\n", {"v": 2})
+    assert (tmp_path / "pgn" / "G1-G1.pgn").read_text() == "second\n"
+    assert s2.games()[0][1] is GameStatus.DONE

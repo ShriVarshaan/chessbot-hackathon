@@ -107,9 +107,10 @@ def _atomic_write(path: Path, text: str) -> None:
     _fsync_dir(path.parent)
 
 
-# Serialises all_games.pgn appends between Store instances in one process
-# (Windows emulates O_APPEND, so concurrent handles can overwrite each other).
-_APPEND_LOCK = threading.Lock()
+# Serialises the whole of record_result between Store instances in one process
+# (Windows emulates O_APPEND and os.replace fails on a file another thread is
+# replacing). Cross-process safety is provided only by the DB step.
+_RECORD_LOCK = threading.RLock()
 
 
 class Store:
@@ -276,7 +277,9 @@ class Store:
                 f"cannot mark game {game_id} running: unknown or not queued/running")
 
     def _db_record(self, result: GameResult) -> None:
-        """Step 4: one transaction; re-checks not-DONE so it holds across processes."""
+        """Step 4: one transaction that re-checks not-DONE. Only this DB step is
+        guaranteed correct across processes; the file steps are serialised by
+        _RECORD_LOCK within one process only."""
         with self._lock:
             self._tx_begin()
             try:
@@ -307,23 +310,25 @@ class Store:
 
     def record_result(self, result: GameResult, pgn_text: str, detail_json: dict) -> None:
         gid = result.game_id
-        with self._lock:
+        with _RECORD_LOCK, self._lock:
             if self._status(gid) is GameStatus.DONE:
                 raise StoreError(f"game {gid} already has a result")
-            self._archive_old_files(gid)
-            _atomic_write(self.dir / "pgn" / f"{gid}.pgn", pgn_text)
-            allp = self.dir / "all_games.pgn"
-            existed = allp.exists()
-            entry = (pgn_text if pgn_text.endswith("\n") else pgn_text + "\n") + "\n"
-            with _APPEND_LOCK:
+            try:
+                self._archive_old_files(gid)
+                _atomic_write(self.dir / "pgn" / f"{gid}.pgn", pgn_text)
+                allp = self.dir / "all_games.pgn"
+                existed = allp.exists()
+                entry = (pgn_text if pgn_text.endswith("\n") else pgn_text + "\n") + "\n"
                 with open(allp, "a", encoding="utf-8", newline="\n") as f:
                     f.write(entry)
                     f.flush()
                     os.fsync(f.fileno())
-            if not existed:
-                _fsync_dir(self.dir)
-            _atomic_write(self.dir / "games" / f"{gid}.json",
-                          json.dumps(detail_json, indent=1))
+                if not existed:
+                    _fsync_dir(self.dir)
+                _atomic_write(self.dir / "games" / f"{gid}.json",
+                              json.dumps(detail_json, indent=1))
+            except OSError as e:
+                raise StoreError(f"writing files for game {gid} failed: {e}") from e
             self._db_record(result)
 
     def mark_aborted(self, game_id: str, reason: str, max_retries: int = 2) -> GameStatus:

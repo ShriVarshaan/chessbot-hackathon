@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chess Bot Arena</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header id="top">
+  <h1 id="title">Chess Bot Arena</h1>
+  <div id="phase" class="phase"></div>
+  <div id="status" class="status"><span id="status-pill" class="pill">Waiting</span><span id="status-msg"></span></div>
+  <span id="conn" class="conn" hidden>reconnecting…</span>
+  <nav id="tabs" role="tablist" aria-label="Views">
+    <button role="tab" id="tab-boards" data-view="boards" aria-selected="true">Boards</button>
+    <button role="tab" id="tab-standings" data-view="standings" aria-selected="false">Standings</button>
+    <button role="tab" id="tab-bracket" data-view="bracket" aria-selected="false">Bracket</button>
+  </nav>
+</header>
+<main>
+  <section id="view-boards" class="view" role="tabpanel"><div id="grid" class="grid"></div></section>
+  <section id="view-standings" class="view" role="tabpanel" hidden>
+    <table id="standings-table" class="standings">
+      <thead><tr><th class="num">#</th><th>Team</th><th class="num">Score</th><th class="num">Buchholz</th><th class="num">H2H</th><th class="num">SB</th><th class="num">Wins</th></tr></thead>
+      <tbody id="standings-body"></tbody>
+    </table>
+    <p id="standings-empty" class="quiet">No standings yet. They appear after the first game finishes.</p>
+  </section>
+  <section id="view-bracket" class="view" role="tabpanel" hidden>
+    <div id="bracket" class="bracket"></div>
+    <p id="bracket-empty" class="quiet">The knockout bracket appears once the Swiss rounds are done.</p>
+  </section>
+</main>
+<script src="board.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

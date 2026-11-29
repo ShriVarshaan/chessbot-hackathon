@@ -1,6 +1,6 @@
 # Protocol and event contracts (CONTRACT FILE: orchestrator-owned)
 
-Version 1. Changes need an orchestrator decision logged in `docs/PROGRESS.md`. The transport section may be revised once T00c's measurements are in.
+Version 1.1. Changes need an orchestrator decision logged in `docs/PROGRESS.md`. v1.1 applies T00c findings R1–R5 (`docs/spikes/T00c-latency.md`).
 
 ## 1. Bot interface (participants)
 ```python
@@ -32,7 +32,7 @@ runner.py + team bot.py   (untrusted; SIGSTOPped between turns)
 |---|---|---|
 | `hello` | `v` (int, =1) | start: the supervisor spawns the bot child, which imports `bot.py`. The startup budget (default 10 s, off-clock) starts now |
 | `ping` | `id` | latency calibration. **Answered by the supervisor** (by `runner.py` in `play.py` mode) |
-| `go` | `id`, `fen` (start FEN of the game), `moves` (list of UCI, all plies so far incl. book), `time_left` (float s), `inc` (float s) | your turn. The supervisor SIGCONTs the child, then forwards it |
+| `go` | `id`, `fen` (start FEN of the game), `moves` (list of UCI, all plies so far incl. book), `time_left` (float s), `inc` (float s) | your turn. The supervisor writes it into the child's pipe **while the child is still stopped**, then SIGCONTs the child (R3) |
 | `quit` | — | end. The child gets SIGCONT then SIGTERM; after 1 s, SIGKILL; then the supervisor exits 0 |
 
 ### Bot side → referee
@@ -46,12 +46,16 @@ runner.py + team bot.py   (untrusted; SIGSTOPped between turns)
 EOF on the container stdout, or the process exiting, means **CRASH**. If no `ready` arrives within the startup budget, it's **STARTUP_FAILURE**.
 
 ## 4. Timing rules (referee side)
-- `t_send = perf_counter()` immediately after writing and flushing `go`. `t_recv` is stamped by the dedicated reader thread when the reply line arrives.
-- `elapsed = t_recv − t_send`; `charged = max(0, elapsed − allowance)`, where `allowance = min(0.030, median RTT of 10 pings at game start)`.
+- `t_send = perf_counter()` immediately **before** writing `go` (R1). `t_recv` is stamped by the dedicated reader thread when the reply line arrives.
+- `elapsed = max(0, t_recv − t_send)`; `charged = max(0, elapsed − allowance)`, where `allowance = min(0.030, median RTT of 10 pings at game start)`. The 10 pings are **spaced `pace` apart and interleaved White/Black** so they include the idle-link wake-up cost every real `go` pays (R2, ~2.5 s per game, off-clock). Pings are timed exactly like `go`.
 - Flag if `charged > time_left`. Otherwise `time_left = time_left − charged + inc`.
 - Deadline: if no reply by `t_send + time_left + allowance`, the bot gets **TIME_FORFEIT** and its container is killed.
 - Pacing: the referee doesn't send the next `go` until ≥`pace` seconds (default 0.25) after the previous move was received. The hold is on no clock.
-- Startup order: `hello` to White and wait for `ready`, then `hello` to Black and wait for `ready`, then pings to both. The game clock starts at the first `go`.
+- Startup order: start both containers concurrently. Then `hello` to White and wait for `ready`, then `hello` to Black and wait for `ready`, then the paced pings. The game clock starts at the first `go`.
+
+### Implementation constraints (from T00c)
+- **Supervisor (R4):** single-threaded; multiplexes its pipes with `select`/`poll`; spawns the bot child exactly once; creates no other threads or processes. Under `--pids-limit=3` (tini + supervisor + child), anything transient makes a later spawn fail.
+- **Referee side (R5):** one stdout reader thread plus one stderr drain thread per container. Containers run with `--log-driver=none`.
 
 ## 5. Display events (SSE, `GET /events`)
 `event: <type>` / `data: <json>`. On connect, the server sends `snapshot` first. Each client gets a bounded queue and is dropped when the queue is full. All strings that come from teams are untrusted (render with textContent).
@@ -76,7 +80,7 @@ EOF on the container stdout, or the process exiting, means **CRASH**. If no `rea
 ```python
 class Transport(ABC):
     def start(self) -> None: ...                      # launch process/container; raise InfraError on failure
-    def send(self, msg: dict) -> float: ...           # write one line, flush; return perf_counter() after flush
+    def send(self, msg: dict) -> float: ...           # take t = perf_counter(), then write one line + flush; return t (R1)
     def recv(self, timeout: float) -> Received: ...   # Received(msg: dict|None, t_recv: float, error: str|None)
                                                       # error ∈ {"timeout","eof","oversized","malformed"}
     def kill(self) -> None: ...                       # immediate hard stop

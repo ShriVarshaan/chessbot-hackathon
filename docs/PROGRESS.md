@@ -3,42 +3,56 @@
 Last updated: 2026-11-29. Read this file, then `docs/PLAN.md`, then `git log`.
 
 ## Current milestone
-**M0: Bootstrap, contracts, topology spike.** Not started. Waiting for the go-ahead to begin implementation.
+**M1 / wave A: not started.** M0 is complete and pushed. Next is writing the wave A briefs.
 
 ## Completed
 | Step | Commit | Evidence |
 |---|---|---|
-| Step 1: 10 project-scoped skills vendored into `.claude/skills/` (provenance in `SOURCES.md`) | `16cb62d` | Pushed to `origin/main`; Claude Code lists all 10 skills |
-| Plan approved by organiser and saved as `docs/PLAN.md` | (this commit) | Approved 2026-11-29 |
+| Step 1: 10 project-scoped skills vendored into `.claude/skills/` (provenance in `SOURCES.md`) | `16cb62d` | Pushed; Claude Code lists all 10 skills |
+| Plan approved and saved as `docs/PLAN.md` | `c52d65a` | Approved by the organiser 2026-11-29 |
+| T00a: 9 agents, `CLAUDE.md`, `arena/models.py`, `docs/PROTOCOL.md`, T00b/T00c briefs | `07dae45` | — |
+| T00b: scaffolding (`.gitignore`, `.gitattributes`, `pyproject`, `arena.toml`, skeleton, scaffold tests) | `5d2b287`, merged in `8a84d0e` | reviewer: spec PASS, ready to merge (3 minor cosmetic notes); 4/4 tests on `main` |
+| T00c: topology and latency spike | (this commit) `docs/spikes/T00c-latency.md` | Orchestrator reviewed the raw tables; topology B accepted |
+| **M0 verified** | (this commit) | `pytest -m "not docker"` 4 passed; `check-ignore` matches results/, submissions/, .worktrees/, *.pgn, *.db; 9 agents loaded; 0 leftover `arena.managed` containers; spike recorded |
 
-## Next steps (M0, in order)
-1. T00a (orchestrator):
-   - write `.claude/agents/*.md` (9 agents, PLAN §4.1) and `CLAUDE.md`
-   - write the contracts: `arena/models.py`, `docs/PROTOCOL.md` with the display event schema
-   - write the T00b and T00c briefs and the malicious-bot spec
-2. T00b (scaffolder): `.gitignore`, `.gitattributes`, `pyproject.toml`, requirements files, skeleton packages, `arena.toml`.
-3. T00c (systems-engineer): topology/latency spike comparing Windows host and WSL Ubuntu; record the numbers here.
-4. Verify M0 (PLAN §3), push, update this file.
+## Key T00c numbers (on battery, Balanced plan)
+- WSL topology: 4 concurrent games, per-move round trip 1.6 ms median / 3–4 ms p99 / 8–10 ms max (paced: 3.0 / 6.4 / 11). The Windows host is 1.5–2× worse at the median and 2–4× worse in the tail.
+- SIGSTOP freeze is exact (0 ns of child CPU), and a pair costs ~0.07 ms. `--pids-limit=3` works and blocks fork, threads and subprocess. `--log-driver=none` works with `-i`.
+- Container start ~0.5–0.6 s; whole lifecycle ~0.75–0.9 s. Paced ping calibration adds ~2.5 s per game (runtime estimate +~1 min at N=4).
+- Single-core speed drops ~30 % at N=4 and ~70 % at N=8 (on battery).
+
+## Next steps
+1. Write the wave A briefs (PROTOCOL v1.1 is binding): T01 (systems-engineer), T02, T03, T04, T05, T08, T10a (implementer), T06 (frontend-implementer). For each: create its worktree, record BASE, dispatch in parallel with disjoint file ownership.
+2. Owed by the orchestrator before wave B: the T13 malicious-bot spec.
+3. **Before T07b picks N, re-run the CPU-speed and paced measurements on AC power in "Best performance" mode** (T00c ran on battery).
 
 ## Task status
 | ID | Status | Branch | Worktree | BASE | Review verdict |
 |---|---|---|---|---|---|
-| (none started) | | | | | |
+| T00a | done | main | — | — | — |
+| T00b | merged | (deleted) | (removed) | `07dae45` | ready to merge |
+| T00c | done (measurement) | — | scratch | — | accepted |
 
 ## Unmerged branches
 None.
 
 ## Open decisions
-None. All rule questions were answered (PLAN §0 ✅ rows).
+None. Topology is decided: WSL Ubuntu (B).
 
 ## Known issues
-- Git on Windows warns about LF→CRLF line endings for the skill files; `.gitattributes` (`eol=lf`) lands in T00b.
+- Project agents created mid-session loaded after a short delay. They're dispatchable by name now (`subagent_type: implementer`, etc.). Until they loaded, `general-purpose` with a role-file pointer was used (T00b, T00c).
+- Subagents can't write report files directly (the harness blocks writes it classifies as a "report"). Rule from now on: implementers return their report text in their final message, and the orchestrator saves it to `docs/reports/Txx.md`. Same for the reviewer verdicts worth keeping.
+- The T00c raw data is in session scratch, which isn't durable. The summary is in `docs/spikes/T00c-latency.md`.
+- The BuildKit cache holds an unlabelled pip layer from the spike. Harmless; it isn't pruned (no unscoped prunes, by rule).
 
 ## Environment facts
 - Laptop: Intel Core Ultra 7 155U (2P+8E+2LP, 14 threads), 15.5 GB RAM, Docker Desktop 28.3 (14 vCPUs, ~7.5 GB).
-- WSL distro `Ubuntu` 24.04.4: Python 3.12.3, Docker CLI 29.1.3. Host Python 3.14.2; `py -3.12` is also available.
+- WSL distro `Ubuntu` 24.04.4: Python 3.12.3, Docker CLI 29.1.3; no pytest or chess yet. Host: Python 3.14.2 with pytest 9.1.1 and chess installed (T00b); `py -3.12` is available (no pytest).
 - `gh` CLI is not installed. Remote: `origin` → github.com/ShriVarshaan/chessbot-hackathon.
 
 ## Rulings log
-- 2026-11-29: the referee runs in WSL Ubuntu (same as EC2), with a portable fallback to the Windows host; T00c confirms the choice.
+- 2026-11-29: the referee runs in WSL Ubuntu (topology B), confirmed by T00c. The Windows host stays as a development fallback.
 - 2026-11-29: worktrees are created manually from local `main`, not with `isolation: worktree`.
+- 2026-11-29: the T00c spike counts as measurement, so its review is the orchestrator checking the raw numbers.
+- 2026-11-29: T00b's commit carries a Haiku co-author trailer instead of Opus. Accepted, since it's more accurate about who wrote it.
+- 2026-11-29: PROTOCOL bumped to v1.1 with T00c R1–R5 (pre-write `t_send`, paced ping calibration, `go` written before SIGCONT, single-threaded supervisor, per-container reader and drain threads with `--log-driver=none`). Cost if wrong: re-tuning in T07b.

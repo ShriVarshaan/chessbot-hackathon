@@ -3,7 +3,7 @@
 Last updated: 2026-11-29. Read this file, then `docs/PLAN.md`, then `git log`.
 
 ## Current milestone
-**M1 / wave A: not started.** M0 is complete and pushed. Next is writing the wave A briefs.
+**M1 / wave A: in progress.** 8 tasks are running in parallel worktrees from BASE `aa491a6` (briefs committed in `aa491a6`).
 
 ## Completed
 | Step | Commit | Evidence |
@@ -22,7 +22,7 @@ Last updated: 2026-11-29. Read this file, then `docs/PLAN.md`, then `git log`.
 - Single-core speed drops ~30 % at N=4 and ~70 % at N=8 (on battery).
 
 ## Next steps
-1. Write the wave A briefs (PROTOCOL v1.1 is binding): T01 (systems-engineer), T02, T03, T04, T05, T08, T10a (implementer), T06 (frontend-implementer). For each: create its worktree, record BASE, dispatch in parallel with disjoint file ownership.
+1. As each wave A task reports: save its report to `docs/reports/Txx.md`, build the diff package, dispatch its reviewer, run the fix loop, then merge. M1 itself = T01 merged and verified; T02–T04 make up M3; T05 is part of M5; T06 is part of M7; T08 is part of M4.
 2. Owed by the orchestrator before wave B: the T13 malicious-bot spec.
 3. **Before T07b picks N, re-run the CPU-speed and paced measurements on AC power in "Best performance" mode** (T00c ran on battery).
 
@@ -32,9 +32,19 @@ Last updated: 2026-11-29. Read this file, then `docs/PLAN.md`, then `git log`.
 | T00a | done | main | — | — | — |
 | T00b | merged | (deleted) | (removed) | `07dae45` | ready to merge |
 | T00c | done (measurement) | — | scratch | — | accepted |
+| T01 | running (systems-engineer) | `task/T01-harness-core` | `.worktrees/T01` | `aa491a6` | pending (security-reviewer) |
+| T02 | running (implementer) | `task/T02-swiss` | `.worktrees/T02` | `aa491a6` | pending (reviewer) |
+| T03 | running (implementer) | `task/T03-standings` | `.worktrees/T03` | `aa491a6` | pending (reviewer) |
+| T04 | running (implementer) | `task/T04-knockout` | `.worktrees/T04` | `aa491a6` | pending (reviewer) |
+| T05 | running (implementer) | `task/T05-rules` | `.worktrees/T05` | `aa491a6` | pending (security-reviewer) |
+| T06 | running (frontend-implementer) | `task/T06-display` | `.worktrees/T06` | `aa491a6` | pending (reviewer) |
+| T08 | running (implementer) | `task/T08-baselines` | `.worktrees/T08` | `aa491a6` | pending (reviewer) |
+| T10a | running (implementer) | `task/T10a-store` | `.worktrees/T10a` | `aa491a6` | pending (reviewer) |
+
+**Resuming mid-wave:** subagents don't survive a session restart. For each branch above, check `git log aa491a6..task/<id>`. If there are commits, review them against the brief. If there are none, re-dispatch from the brief.
 
 ## Unmerged branches
-None.
+- All 8 wave A branches above (in progress).
 
 ## Open decisions
 None. Topology is decided: WSL Ubuntu (B).

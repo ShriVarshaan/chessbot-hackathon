@@ -1,6 +1,6 @@
 # Protocol and event contracts (CONTRACT FILE: orchestrator-owned)
 
-Version 1.1. Changes need an orchestrator decision logged in `docs/PROGRESS.md`. v1.1 applies T00c findings R1–R5 (`docs/spikes/T00c-latency.md`).
+Version 1.2. Changes need an orchestrator decision logged in `docs/PROGRESS.md`. v1.1 applies T00c findings R1–R5 (`docs/spikes/T00c-latency.md`). v1.2 adds team names and the tournament title to the display events (T06 finding).
 
 ## 1. Bot interface (participants)
 ```python
@@ -62,14 +62,14 @@ EOF on the container stdout, or the process exiting, means **CRASH**. If no `rea
 
 | event | data |
 |---|---|
-| `snapshot` | `{"layout":{"parallel":N}, "slots":[SlotState|null…], "standings":[StandingRow…], "bracket":Bracket|null, "status":Status}` |
+| `snapshot` | `{"title":str, "layout":{"parallel":N}, "slots":[SlotState|null…], "standings":[StandingRow…], "bracket":Bracket|null, "status":Status}` |
 | `layout` | `{"parallel":N}` |
 | `game_start` | `{"slot":i, "game_id", "stage", "round", "white":{"id","name"}, "black":{"id","name"}, "fen", "moves":[uci…] (book plies), "clocks":{"white":s,"black":s}, "armageddon":bool}` |
 | `turn` | `{"slot":i, "game_id", "color":"white"|"black", "clocks":{"white":s,"black":s}}` sent when `go` is sent; the client ticks that clock only |
 | `move` | `{"slot":i, "game_id", "ply":n, "uci", "san", "fen", "clocks":{"white":s,"black":s}}` |
 | `game_end` | `{"slot":i, "game_id", "result":"1-0"|"0-1"|"1/2-1/2", "termination":Termination value, "detail":str}` |
-| `standings` | `{"rows":[StandingRow as dict…]}` |
-| `bracket` | `{"matches":[{"match_id","stage","high_seed","low_seed","score":[a,b],"winner"}…]}` |
+| `standings` | `{"rows":[StandingRow as dict + `"name"`…]}` (every row carries the team display name) |
+| `bracket` | `{"matches":[{"match_id","stage","high_seed","high_name","low_seed","low_name","score":[a,b],"winner"}` (names null for empty or bye slots)…]}` |
 | `status` | `{"phase":"swiss"|"knockout"|"done"|"idle", "round":n, "paused":bool, "message":str}` |
 
 `SlotState` = the latest `game_start` merged with the moves so far and the current clocks and turn, so a reconnecting browser can redraw mid-game.

@@ -1,0 +1,41 @@
+[tournament]
+name = "Builders Club Chess Bot Hackathon"
+seed = 20261129
+swiss_rounds = 4
+knockout_size = 8
+bye_points = 1.0
+
+[time]
+base = 30.0
+increment = 0.5
+ply_cap = 150
+armageddon_white_base = 30.0
+armageddon_black_base = 20.0
+pace = 0.25
+startup_timeout = 10.0
+allowance_cap = 0.030
+
+[run]
+parallel = 4          # 1-8, clamped to NCPU-1
+cpus = "auto"         # or explicit list, e.g. [1,2,3,4]
+result_hold = 4.0     # display-only banner seconds
+max_retries = 2
+results_dir = "results"
+submissions_dir = "submissions"
+
+[sandbox]
+image = "arena-bot:1"
+memory = "512m"
+pids_limit = 3
+tmpfs_size = "16m"
+log_cap_bytes = 65536
+
+[checker]
+max_total_bytes = 1048576
+max_files = 50
+smoke_ply_cap = 40
+extra_allowed_modules = []
+
+[display]
+host = "127.0.0.1"
+port = 8000

@@ -68,8 +68,8 @@ EOF on the container stdout, or the process exiting, means **CRASH**. If no `rea
 | `turn` | `{"slot":i, "game_id", "color":"white"|"black", "clocks":{"white":s,"black":s}}` sent when `go` is sent; the client ticks that clock only |
 | `move` | `{"slot":i, "game_id", "ply":n, "uci", "san", "fen", "clocks":{"white":s,"black":s}}` |
 | `game_end` | `{"slot":i, "game_id", "result":"1-0"|"0-1"|"1/2-1/2", "termination":Termination value, "detail":str}` |
-| `standings` | `{"rows":[StandingRow as dict + `"name"`…]}` (every row carries the team display name) |
-| `bracket` | `{"matches":[{"match_id","stage","high_seed","high_name","low_seed","low_name","score":[a,b],"winner"}` (names null for empty or bye slots)…]}` |
+| `standings` | `{"rows":[StandingRow as dict, plus "name"…]}`. Every row carries the team display name |
+| `bracket` | `{"matches":[{"match_id","stage","high_seed","high_name","low_seed","low_name","score":[a,b],"winner"}…]}`. Names are null for empty or bye slots |
 | `status` | `{"phase":"swiss"|"knockout"|"done"|"idle", "round":n, "paused":bool, "message":str}` |
 
 `SlotState` = the latest `game_start` merged with the moves so far and the current clocks and turn, so a reconnecting browser can redraw mid-game.

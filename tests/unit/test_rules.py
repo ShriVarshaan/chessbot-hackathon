@@ -1,0 +1,297 @@
+"""Tests for harness.rules (static submission checker)."""
+from __future__ import annotations
+
+import os
+import shutil
+from pathlib import Path
+
+import pytest
+
+from harness import rules
+from harness.rules import Finding, check_source, check_submission
+
+CORPUS = Path(__file__).resolve().parent.parent / "rules_corpus"
+SAMPLES = sorted(p for p in CORPUS.iterdir() if p.is_dir())
+
+
+def _expect(sample: Path) -> set[str]:
+    lines = {ln.strip() for ln in (sample / "EXPECT").read_text().splitlines() if ln.strip()}
+    return set() if lines == {"OK"} else lines
+
+
+def test_corpus_size_and_mix():
+    assert len(SAMPLES) >= 60
+    ok = [s for s in SAMPLES if _expect(s) == set()]
+    assert len(ok) >= 15
+    assert len(SAMPLES) - len(ok) >= 45
+
+
+@pytest.mark.parametrize("sample", SAMPLES, ids=[s.name for s in SAMPLES])
+def test_corpus_sample(sample: Path, tmp_path: Path):
+    dest = tmp_path / "sub"
+    shutil.copytree(sample, dest, ignore=shutil.ignore_patterns("EXPECT"))
+    found = check_submission(dest)
+    assert {f.rule for f in found} == _expect(sample), found
+
+
+def test_corpus_covers_every_rule():
+    seen: set[str] = set()
+    for s in SAMPLES:
+        seen |= _expect(s)
+    # file-level rules that need tmp files are covered further down in this file
+    ast_rules = {"IMPORT_NOT_ALLOWED", "BANNED_CHESS_MODULE", "BANNED_BUILTIN", "DYNAMIC_ATTR",
+                 "DUNDER_ACCESS", "FRAME_ACCESS", "DUNDER_STRING", "RESTRICTED_ATTR",
+                 "SYNTAX_ERROR", "NOT_UTF8", "BAD_ENCODING_COOKIE", "SHADOWS_MODULE",
+                 "NO_BOT_PY", "NON_PY_FILE", "BAD_FILENAME"}
+    assert ast_rules <= seen
+
+
+def test_rules_does_not_import_arena():
+    text = Path(rules.__file__).read_text(encoding="utf-8")
+    assert "import arena" not in text and "from arena" not in text
+
+
+# ---------------------------------------------------------------- check_source
+
+def test_finding_is_frozen_with_path_and_line():
+    f = check_source(b"import x\nimport subprocess\n", "pkg/sub.py", set())
+    assert f == [Finding("IMPORT_NOT_ALLOWED", "pkg/sub.py", 1, f[0].message, f[0].hint),
+                 Finding("IMPORT_NOT_ALLOWED", "pkg/sub.py", 2, f[1].message, f[1].hint)]
+    with pytest.raises(Exception):
+        f[0].line = 3  # type: ignore[misc]
+    assert all(x.message and x.hint for x in f)
+
+
+def test_findings_sorted_by_path_line_rule():
+    src = b"x = 1\neval('1')\nimport socket\nprint(__builtins__)\n"
+    got = [(f.line, f.rule) for f in check_source(src, "a.py", set())]
+    assert got == [(2, "BANNED_BUILTIN"), (3, "IMPORT_NOT_ALLOWED"), (4, "DUNDER_ACCESS")]
+
+
+def test_import_os_hint_mentions_os_path():
+    (f,) = check_source(b"import os\n", "bot.py", set())
+    assert f.rule == "IMPORT_NOT_ALLOWED"
+    assert "os.path" in f.hint
+
+
+def test_os_path_is_fine_but_os_system_through_it_is_not():
+    assert check_source(b"import os.path\nprint(os.path.join('a','b'))\n", "bot.py", set()) == []
+    got = check_source(b"import os.path\nos.system('ls')\n", "bot.py", set())
+    assert [(f.rule, f.line) for f in got] == [("IMPORT_NOT_ALLOWED", 2)]
+
+
+def test_chess_submodules():
+    assert check_source(b"import chess.pgn\nfrom chess import pgn\nfrom chess.pgn import read_game\n",
+                        "bot.py", set()) == []
+    got = check_source(b"from chess import engine\n", "bot.py", set())
+    assert [f.rule for f in got] == ["BANNED_CHESS_MODULE"]
+    got = check_source(b"import chess\nchess.engine.SimpleEngine\n", "bot.py", set())
+    assert [f.rule for f in got] == ["BANNED_CHESS_MODULE"]
+
+
+def test_extra_allowed_module_and_submodule():
+    assert [f.rule for f in check_source(b"import numpy\n", "bot.py", set())] == ["IMPORT_NOT_ALLOWED"]
+    assert check_source(b"import numpy\nimport numpy.linalg\nfrom numpy import array\n",
+                        "bot.py", set(), extra_allowed=["numpy"]) == []
+    assert [f.rule for f in check_source(b"import numpyx\n", "bot.py", set(), ["numpy"])] == [
+        "IMPORT_NOT_ALLOWED"]
+
+
+def test_local_and_relative_imports():
+    src = b"from helpers import evaluate\nfrom engine.search import search\nfrom . import y\nfrom .z import q\n"
+    assert check_source(src, "bot.py", {"helpers", "engine", "engine.search"}) == []
+    assert [f.rule for f in check_source(b"import helpers\n", "bot.py", set())] == ["IMPORT_NOT_ALLOWED"]
+
+
+def test_import_inside_function_and_try():
+    src = b"def f():\n    try:\n        import ctypes\n    except ImportError:\n        pass\n"
+    got = check_source(src, "bot.py", set())
+    assert [(f.rule, f.line) for f in got] == [("IMPORT_NOT_ALLOWED", 3)]
+
+
+def test_dynamic_attr_literal_is_allowed_but_aliasing_is_not():
+    assert check_source(b"x = getattr(o, 'name')\nhasattr(o, 'y')\n", "bot.py", set()) == []
+    assert [f.rule for f in check_source(b"g = getattr\n", "bot.py", set())] == ["DYNAMIC_ATTR"]
+    assert [f.rule for f in check_source(b"getattr(o, n)\n", "bot.py", set())] == ["DYNAMIC_ATTR"]
+    assert {f.rule for f in check_source(b"getattr(o, '__class__')\n", "bot.py", set())} == {
+        "DYNAMIC_ATTR", "DUNDER_STRING"}
+
+
+def test_dunder_allowlist_and_definitions():
+    src = (b"class A:\n    def __init__(self):\n        self.x = 1\n"
+           b"    def __lt__(self, o):\n        return self.x < o.x\n"
+           b"if __name__ == '__main__':\n    print(A.__name__, A().__class__, A.__doc__)\n")
+    assert check_source(src, "bot.py", set()) == []
+
+
+def test_frame_walking_flagged_per_attribute():
+    got = check_source(b"g.gi_frame.f_back.f_globals\n", "bot.py", set())
+    assert [f.rule for f in got] == ["FRAME_ACCESS"] * 3
+
+
+def test_dunder_string():
+    assert [f.rule for f in check_source(b"x = '__globals__'\n", "bot.py", set())] == ["DUNDER_STRING"]
+    assert check_source(b"x = '__main__'\n", "bot.py", set()) == []
+
+
+def test_attrgetter_literal_ok_nonliteral_bad():
+    ok = b"import operator\nf = operator.attrgetter('x', 'y.z')\n"
+    assert check_source(ok, "bot.py", set()) == []
+    bad = b"import operator\nf = operator.attrgetter(n)\n"
+    assert [f.rule for f in check_source(bad, "bot.py", set())] == ["RESTRICTED_ATTR"]
+    alias = b"from operator import attrgetter as ag\nf = ag('__globals__')\n"
+    assert {f.rule for f in check_source(alias, "bot.py", set())} >= {"RESTRICTED_ATTR"}
+
+
+def test_module_reexport_of_banned_module_is_flagged():
+    got = check_source(b"import dataclasses\ndataclasses.inspect.currentframe()\n", "bot.py", set())
+    assert [f.rule for f in got] == ["IMPORT_NOT_ALLOWED"]
+    got = check_source(b"import random\nrandom._os.system('x')\n", "bot.py", set())
+    assert [f.rule for f in got] == ["RESTRICTED_ATTR"]
+
+
+def test_sys_restrictions():
+    assert check_source(b"import sys\nsys.setrecursionlimit(5000)\nprint(sys.maxsize)\n", "bot.py", set()) == []
+    assert [f.rule for f in check_source(b"from sys import modules\n", "bot.py", set())] == ["RESTRICTED_ATTR"]
+    assert [f.rule for f in check_source(b"from sys import *\n", "bot.py", set())] == ["RESTRICTED_ATTR"]
+
+
+def test_syntax_error_line():
+    (f,) = check_source(b"x = 1\ny = (\n", "bot.py", set())
+    assert f.rule == "SYNTAX_ERROR" and f.line >= 2
+
+
+def test_not_utf8_and_bom_and_cookie():
+    assert [f.rule for f in check_source(b"x = '\xff'\n", "bot.py", set())] == ["NOT_UTF8"]
+    assert check_source(b"\xef\xbb\xbfx = 1\n", "bot.py", set()) == []
+    assert check_source(b"# -*- coding: UTF_8 -*-\nx = 1\n", "bot.py", set()) == []
+    assert check_source(b"# coding=utf8\nx = 1\n", "bot.py", set()) == []
+    got = check_source(b"x = 1\n# -*- coding: utf-7 -*-\n", "bot.py", set())
+    assert [(f.rule, f.line) for f in got] == [("BAD_ENCODING_COOKIE", 2)]
+    got = check_source(b"# vim: set fileencoding=latin-1 :\n", "bot.py", set())
+    assert [f.rule for f in got] == ["BAD_ENCODING_COOKIE"]
+
+
+def test_deep_nesting_does_not_crash():
+    src = b"x = " + b"(" * 150 + b"1" + b")" * 150 + b"\n" + b"y = " + b"-" * 5000 + b"1\n"
+    got = check_source(src, "bot.py", set())
+    assert got and all(f.rule == "SYNTAX_ERROR" for f in got)
+
+
+def test_match_class_dunder_keyword():
+    src = b"match x:\n    case C(__globals__=g):\n        pass\n"
+    assert [f.rule for f in check_source(src, "bot.py", set())] == ["DUNDER_ACCESS"]
+
+
+# ------------------------------------------------------------ check_submission
+
+def _write(root: Path, rel: str, text: str | bytes = "x = 1\n") -> None:
+    p = root / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_bytes(text.encode() if isinstance(text, str) else text)
+
+
+def _rules(root: Path, **kw) -> set[str]:
+    return {f.rule for f in check_submission(root, **kw)}
+
+
+def test_no_bot_py(tmp_path):
+    _write(tmp_path, "helpers.py")
+    assert _rules(tmp_path) == {"NO_BOT_PY"}
+
+
+def test_non_py_file_and_pycache(tmp_path):
+    _write(tmp_path, "bot.py")
+    _write(tmp_path, "notes.txt", "hi")
+    assert _rules(tmp_path) == {"NON_PY_FILE", "BAD_FILENAME"}
+    _write(tmp_path, "__pycache__/x.pyc", b"\x00\x01")
+    got = check_submission(tmp_path)
+    paths = {f.path for f in got if f.rule == "NON_PY_FILE"}
+    assert paths == {"notes.txt", "__pycache__", "__pycache__/x.pyc"}
+
+
+def test_symlink_file_and_dir(tmp_path):
+    _write(tmp_path, "bot.py")
+    _write(tmp_path, "real/a.py")
+    try:
+        os.symlink(tmp_path / "real" / "a.py", tmp_path / "link.py")
+        os.symlink(tmp_path / "real", tmp_path / "linkdir", target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks not supported here")
+    got = check_submission(tmp_path)
+    assert {(f.rule, f.path) for f in got} == {("SYMLINK", "link.py"), ("SYMLINK", "linkdir")}
+
+
+def test_too_large(tmp_path):
+    _write(tmp_path, "bot.py", "x = 1\n" + "# " + "a" * 100 + "\n")
+    assert _rules(tmp_path, max_total_bytes=50) == {"TOO_LARGE"}
+    assert _rules(tmp_path, max_total_bytes=10_000) == set()
+    (f,) = check_submission(tmp_path, max_total_bytes=50)
+    assert f.line == 0
+
+
+def test_too_many_files(tmp_path):
+    _write(tmp_path, "bot.py")
+    for i in range(50):
+        _write(tmp_path, f"m{i}.py")
+    assert _rules(tmp_path) == {"TOO_MANY_FILES"}
+    assert _rules(tmp_path, max_files=51) == set()
+
+
+def test_bad_filename(tmp_path):
+    _write(tmp_path, "bot.py")
+    _write(tmp_path, "my-helper.py")
+    _write(tmp_path, "9lives.py")
+    got = check_submission(tmp_path)
+    assert {(f.rule, f.path) for f in got} == {("BAD_FILENAME", "my-helper.py"), ("BAD_FILENAME", "9lives.py")}
+
+
+@pytest.mark.parametrize("rel", ["json.py", "random.py", "chess.py", "harness.py", "runner.py",
+                                 "supervisor.py", "os.py", "json/__init__.py", "chess/x.py"])
+def test_shadows_module(tmp_path, rel):
+    _write(tmp_path, "bot.py")
+    _write(tmp_path, rel)
+    got = check_submission(tmp_path)
+    assert [f.rule for f in got] == ["SHADOWS_MODULE"]
+
+
+def test_nested_stdlib_name_is_not_shadowing(tmp_path):
+    _write(tmp_path, "bot.py", "from pkg import json\n")
+    _write(tmp_path, "pkg/json.py")
+    assert check_submission(tmp_path) == []
+
+
+def test_local_modules_and_findings_use_relative_slash_paths(tmp_path):
+    _write(tmp_path, "bot.py", "from engine.search import search\n")
+    _write(tmp_path, "engine/search.py", "import socket\n")
+    got = check_submission(tmp_path)
+    assert [(f.rule, f.path, f.line) for f in got] == [("IMPORT_NOT_ALLOWED", "engine/search.py", 1)]
+
+
+def test_syntax_error_reported_with_path(tmp_path):
+    _write(tmp_path, "bot.py", "def f(:\n")
+    got = check_submission(tmp_path)
+    assert [(f.rule, f.path, f.line) for f in got] == [("SYNTAX_ERROR", "bot.py", 1)]
+
+
+def test_clean_submission_is_empty(tmp_path):
+    _write(tmp_path, "bot.py", "import random\n\ndef choose(board):\n    return random.choice(list(board.legal_moves))\n")
+    assert check_submission(tmp_path) == []
+
+
+def test_extra_allowed_threaded_through_submission(tmp_path):
+    _write(tmp_path, "bot.py", "import numpy\n")
+    assert _rules(tmp_path) == {"IMPORT_NOT_ALLOWED"}
+    assert _rules(tmp_path, extra_allowed=["numpy"]) == set()
+
+
+def test_chess_banned_module_reached_through_pgn_namespace():
+    src = b"import chess.pgn\nchess.pgn.chess.engine.SimpleEngine\n"
+    assert [f.rule for f in check_source(src, "bot.py", set())] == ["BANNED_CHESS_MODULE"]
+    src = b"from chess import pgn\npgn.chess.polyglot\n"
+    assert [f.rule for f in check_source(src, "bot.py", set())] == ["BANNED_CHESS_MODULE"]
+
+
+def test_module_reexport_via_local_helper_stdlib_name():
+    src = b"from helpers import random\nrandom._os.system('x')\n"
+    assert [f.rule for f in check_source(src, "bot.py", {"helpers"})] == ["RESTRICTED_ATTR"]

@@ -1,0 +1,44 @@
+# Arena runtime output
+results/
+submissions/
+logs/
+*.pgn
+*.db
+*.db-wal
+*.db-shm
+
+# Worktrees and local tooling
+.worktrees/
+.superpowers/
+.claude/settings.local.json
+scratch/
+
+# Python envs and builds
+.venv/
+venv/
+env/
+dist/
+build/
+*.egg-info/
+__pycache__/
+*.py[cod]
+
+# Test and lint caches
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+playwright-report/
+test-results/
+
+# Archives and Docker/Stockfish artifacts
+*.tar
+*.tar.gz
+docker-artifacts/
+stockfish*/
+
+# OS and IDE
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

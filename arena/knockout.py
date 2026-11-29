@@ -22,7 +22,8 @@ _FEEDERS = {"SF1": ("QF1", "QF2"), "SF2": ("QF3", "QF4"), "F": ("SF1", "SF2")}
 
 def build_bracket(seeds: list[str], size: int = 8) -> list[MatchState]:
     """Build the bracket. `size` is only an upper cap; the real size is the
-    smallest of 2, 4, 8 that fits `len(seeds)` (capped at `size`, max 8)."""
+    smallest of 2, 4, 8 that fits `len(seeds)` (capped at `size`, max 8).
+    Seeds beyond the bracket size (top 8 at most) are ignored."""
     n = len(seeds)
     if n < 2:
         raise ValueError("need at least 2 seeds")
@@ -30,7 +31,6 @@ def build_bracket(seeds: list[str], size: int = 8) -> list[MatchState]:
     while real < n and real < min(size, 8):
         real *= 2
     seeds = list(seeds[:real])
-    rank = {t: i + 1 for i, t in enumerate(seeds)}
 
     def team(seed_no: int):
         return seeds[seed_no - 1] if seed_no <= len(seeds) else None
@@ -49,8 +49,6 @@ def build_bracket(seeds: list[str], size: int = 8) -> list[MatchState]:
         bracket.append(MatchState("F", Stage.FINAL, seeds[0], seeds[1]))
     else:
         bracket.append(MatchState("F", Stage.FINAL, None, None))
-    for m in bracket:
-        m._rank = rank  # seed numbers, used by advance to order high/low
     return bracket
 
 
@@ -91,17 +89,26 @@ def _points(match: MatchState) -> tuple[float, float]:
     return hi, lo
 
 
-def match_status(match: MatchState) -> str:
-    if match.winner is not None:
-        return "decided"
+def _outcome(match: MatchState) -> tuple[str, str | None]:
+    """Stateless (status, winner) derived from the teams and recorded games."""
     if not _playable(match):
-        return "pending"
-    if match.armageddon is not None:
-        return "decided"
+        return ("decided", match.winner) if match.winner is not None else ("pending", None)
     if len(match.games) < _n_regular(match):
-        return "pending"
+        return "pending", None
     hi, lo = _points(match)
-    return "needs_armageddon" if hi == lo else "decided"
+    if hi > lo:
+        return "decided", match.high_seed
+    if lo > hi:
+        return "decided", match.low_seed
+    if match.armageddon is None:
+        return "needs_armageddon", None
+    # White wins -> White advances; draw or Black win -> Black advances
+    a = match.armageddon
+    return "decided", (a.white if a.result == "1-0" else a.black)
+
+
+def match_status(match: MatchState) -> str:
+    return _outcome(match)[0]
 
 
 def armageddon_game(match: MatchState) -> GameSpec:
@@ -111,44 +118,58 @@ def armageddon_game(match: MatchState) -> GameSpec:
                  _REGULAR_TC, _ARM_BLACK_TC, True)
 
 
-def _resolve_winner(match: MatchState) -> None:
-    if match.winner is not None or not _playable(match):
-        return
-    if match.armageddon is not None:
-        # White wins -> White advances; draw or Black win -> Black advances
-        a = match.armageddon
-        match.winner = a.white if a.result == "1-0" else a.black
-        return
-    if len(match.games) < _n_regular(match):
-        return
+def _games_level(match: MatchState) -> bool:
+    if not _playable(match) or len(match.games) < _n_regular(match):
+        return False
     hi, lo = _points(match)
-    if hi > lo:
-        match.winner = match.high_seed
-    elif lo > hi:
-        match.winner = match.low_seed
+    return hi == lo
 
 
 def record(match: MatchState, result: GameResult) -> None:
+    """Route a result into the match and recompute the winner from scratch.
+
+    Re-recording an existing game_id replaces it (correction/rerun)."""
     gid = result.game_id
+    if result.result not in ("1-0", "0-1", "1/2-1/2"):
+        raise ValueError(f"bad result {result.result!r}")
     regular = {f"{match.match_id}-G{i + 1}" for i in range(_n_regular(match))}
     if gid == f"{match.match_id}-ARM":
-        if match_status(match) != "needs_armageddon":
+        if not _games_level(match):
             raise ValueError(f"{match.match_id} does not need an Armageddon")
         match.armageddon = result
     elif gid in regular:
         if not _playable(match):
             raise ValueError(f"{match.match_id} has no teams yet")
-        match.games = [g for g in match.games if g.game_id != gid] + [result]
-        match.games.sort(key=lambda g: g.game_id)
+        if match.armageddon is not None:
+            raise ValueError(f"{match.match_id} Armageddon already recorded")
+        games = [g for g in match.games if g.game_id != gid] + [result]
+        match.games = sorted(games, key=lambda g: int(g.game_id.rsplit("-G", 1)[1]))
     else:
         raise ValueError(f"game {gid} does not belong to match {match.match_id}")
-    _resolve_winner(match)
+    match.winner = _outcome(match)[1]
+
+
+def _seed_numbers(bracket: list[MatchState]) -> dict[str, int]:
+    """Original seed number of every team, from the first-round matches."""
+    ids = {m.match_id for m in bracket}
+    size = 8 if "QF1" in ids else 4
+    d = {m.match_id: m for m in bracket}
+    rank: dict[str, int] = {}
+    for mid, _stage, a, b in _FIRST_ROUND[size]:
+        m = d.get(mid)
+        if m is None:
+            continue
+        if m.high_seed is not None:
+            rank[m.high_seed] = a
+        if m.low_seed is not None:
+            rank[m.low_seed] = b
+    return rank
 
 
 def advance(bracket: list[MatchState]) -> list[MatchState]:
     """Fill later matches whose feeders are decided; return the newly filled ones."""
     d = {m.match_id: m for m in bracket}
-    rank = getattr(bracket[0], "_rank", {}) if bracket else {}
+    rank = _seed_numbers(bracket)
     new = []
     for m in bracket:
         feeders = _FEEDERS.get(m.match_id)

@@ -1,3 +1,5 @@
+import dataclasses
+
 import pytest
 
 from arena.knockout import (advance, armageddon_game, bracket_json, build_bracket,
@@ -222,3 +224,108 @@ def test_bracket_json_literal():
     assert out["matches"][4] == {"match_id": "SF1", "stage": "sf", "high_seed": None,
                                  "low_seed": None, "score": [0.0, 0.0], "winner": None}
     assert len(out["matches"]) == 7 and list(out) == ["matches"]
+
+
+def clone(bracket):
+    """Rebuild fresh MatchState objects from plain fields (as a persistence layer would)."""
+    return [type(m)(**{f.name: getattr(m, f.name) for f in dataclasses.fields(m)})
+            for m in bracket]
+
+
+def test_advance_is_stateless_after_upsets():
+    b = build_bracket(S)
+    d = by_id(b)
+    for s in match_games(d["QF1"]):
+        record(d["QF1"], win_for(s, "t8"))
+    for s in match_games(d["QF2"]):
+        record(d["QF2"], win_for(s, "t4"))
+    for s in match_games(d["QF3"]):
+        record(d["QF3"], win_for(s, "t2"))
+    for s in match_games(d["QF4"]):
+        record(d["QF4"], win_for(s, "t6"))
+    b2 = clone(b)
+    assert not hasattr(b2[0], "_rank")
+    d2 = by_id(b2)
+    assert [m.match_id for m in advance(b2)] == ["SF1", "SF2"]
+    assert (d2["SF1"].high_seed, d2["SF1"].low_seed) == ("t4", "t8")
+    assert (d2["SF2"].high_seed, d2["SF2"].low_seed) == ("t2", "t6")
+    assert match_games(d2["SF1"])[0].white == "t4"
+    for s in match_games(d2["SF1"]):
+        record(d2["SF1"], win_for(s, "t8"))
+    for s in match_games(d2["SF2"]):
+        record(d2["SF2"], win_for(s, "t2"))
+    b3 = clone(b2)
+    d3 = by_id(b3)
+    assert [m.match_id for m in advance(b3)] == ["F"]
+    assert (d3["F"].high_seed, d3["F"].low_seed) == ("t2", "t8")
+    assert match_games(d3["F"])[0].white == "t2"
+
+
+def test_three_seeds_four_bracket_with_bye():
+    b = build_bracket(S[:3])
+    d = by_id(b)
+    assert [m.match_id for m in b] == ["SF1", "SF2", "F"]
+    assert (d["SF1"].high_seed, d["SF1"].low_seed, d["SF1"].winner) == ("t1", None, "t1")
+    assert (d["SF2"].high_seed, d["SF2"].low_seed) == ("t2", "t3")
+    for s in match_games(d["SF2"]):
+        record(d["SF2"], win_for(s, "t3"))
+    assert [m.match_id for m in advance(clone(b))] == ["F"]
+    advance(b)
+    assert (d["F"].high_seed, d["F"].low_seed) == ("t1", "t3")
+
+
+def test_more_than_eight_seeds_uses_top_eight():
+    b = build_bracket([f"t{i}" for i in range(1, 12)])
+    d = by_id(b)
+    assert len(b) == 7
+    assert (d["QF1"].high_seed, d["QF1"].low_seed) == ("t1", "t8")
+
+
+def test_size_caps_bracket():
+    b = build_bracket(S, size=4)
+    assert [m.match_id for m in b] == ["SF1", "SF2", "F"]
+    assert (b[1].high_seed, b[1].low_seed) == ("t2", "t3")
+
+
+def test_record_replaces_duplicate_game_and_updates_winner():
+    qf = by_id(build_bracket(S))["QF1"]
+    g = match_games(qf)
+    record(qf, res(g[0], "1-0"))
+    record(qf, res(g[1], "0-1"))
+    assert qf.winner == "t1"
+    record(qf, res(g[1], "1-0"))  # correction: t8 wins G2 -> level
+    assert len(qf.games) == 2
+    assert qf.winner is None and match_status(qf) == "needs_armageddon"
+    record(qf, res(g[1], "0-1"))
+    assert qf.winner == "t1"
+
+
+def test_correction_after_armageddon_clears_or_keeps_consistent():
+    qf = level_qf()
+    record(qf, res(armageddon_game(qf), "1-0"))
+    assert qf.winner == "t8"
+    with pytest.raises(ValueError):
+        record(qf, res(match_games(qf)[0], "0-1"))
+    assert qf.winner == "t8"
+
+
+def test_record_on_match_without_teams_raises():
+    sf = by_id(build_bracket(S))["SF1"]
+    with pytest.raises(ValueError):
+        record(sf, GameResult("SF1-G1", "a", "b", "1-0", Termination.CHECKMATE, 1, 1.0, 1.0))
+
+
+def test_record_rejects_bad_result_string():
+    qf = by_id(build_bracket(S))["QF1"]
+    bad = GameResult("QF1-G1", "t1", "t8", "2-0", Termination.CHECKMATE, 1, 1.0, 1.0)
+    with pytest.raises(ValueError):
+        record(qf, bad)
+    assert qf.games == []
+
+
+def test_final_games_sorted_numerically():
+    f = build_bracket(S[:2])[0]
+    specs = match_games(f)
+    for s in reversed(specs):
+        record(f, res(s, "1/2-1/2"))
+    assert [g.game_id for g in f.games] == ["F-G1", "F-G2", "F-G3", "F-G4"]

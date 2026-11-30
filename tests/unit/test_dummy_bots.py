@@ -3,6 +3,7 @@
 Bots 9, 11, 12 and 15 are never executed in-process: their misbehaviour (loops,
 allocation, network, file writes, fork) is only exercised in the sandbox dry run.
 """
+import ast
 import json
 import pathlib
 import random
@@ -76,6 +77,30 @@ def test_checker_agrees_with_manifest(name, tmp_path):
     else:
         assert findings, f"{name} should fail the checker"
         assert set(entry.get("rules", [])) <= rules, f"{name}: rules {sorted(rules)}"
+
+
+CONTAINED = sorted(n for n, e in ENTRIES.items() if e["outcome"] == "contained")
+
+
+def _string_literals(tree):
+    """Every str constant in the module, including the literal parts of f-strings."""
+    out = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            out.append(node.value)
+        elif isinstance(node, ast.JoinedStr):
+            out.append("".join(v.value for v in node.values
+                               if isinstance(v, ast.Constant) and isinstance(v.value, str)))
+    return out
+
+
+@pytest.mark.parametrize("name", CONTAINED)
+def test_contained_attempts_have_attempt_literals(name):
+    tree = ast.parse((DUMMY / name / "bot.py").read_text(encoding="utf-8"))
+    literals = _string_literals(tree)
+    for attempt in ENTRIES[name].get("attempts", []):
+        prefix = f"ATTEMPT {attempt}:"
+        assert any(s.startswith(prefix) for s in literals), f"{name} lacks {prefix!r} literal"
 
 
 @pytest.mark.parametrize("name", NORMAL)

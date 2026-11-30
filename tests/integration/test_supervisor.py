@@ -27,7 +27,8 @@ SUPERVISOR = HARNESS / "supervisor.py"
 RULE_ENDS = {G.CHECKMATE, G.STALEMATE, G.INSUFFICIENT_MATERIAL, G.THREEFOLD_REPETITION,
              G.FIFTY_MOVES, G.PLY_CAP}
 FAST = dict(pace=0.01, ping_count=3, ply_cap=30)
-GO1 = {"t": "go", "id": 5, "fen": chess.STARTING_FEN, "moves": [], "time_left": 30.0, "inc": 0.0}
+# Hostile fake bots echo int(time_left) as the go id (they cannot read the real one).
+GO1 = {"t": "go", "id": 30, "fen": chess.STARTING_FEN, "moves": [], "time_left": 30.0, "inc": 0.0}
 
 
 def sup(name: str) -> SubprocessTransport:
@@ -139,7 +140,7 @@ def test_early_reply_ponderer_is_frozen_during_opponent_turn():
     pgid = int(_stat(child)[2])
     t.send(GO1)
     r = t.recv(10)
-    assert r.msg["t"] == "move" and r.msg["id"] == 5
+    assert r.msg["t"] == "move" and r.msg["id"] == 30
     assert wait_for(lambda: state(child) == "T")
     cpu0 = group_cpu(pgid)
     time.sleep(1.0)                                   # the opponent's turn
@@ -163,7 +164,7 @@ def test_unsolicited_line_answers_next_go_with_crash_error():
     t = sup("double_one_write")
     child = handshake(t)
     t.send(GO1)
-    assert t.recv(10).msg["id"] == 5
+    assert t.recv(10).msg["id"] == 30
     t.send({**GO1, "id": 7, "moves": ["a2a3"]})
     assert t.recv(10).msg == {"t": "error", "id": 7, "kind": "crash",
                               "msg": "invalid output: unsolicited"}
@@ -176,7 +177,7 @@ def test_malformed_child_output_is_never_forwarded():
     t = sup("garbage")
     handshake(t)
     t.send(GO1)
-    assert t.recv(10).msg == {"t": "error", "id": 5, "kind": "crash",
+    assert t.recv(10).msg == {"t": "error", "id": 30, "kind": "crash",
                               "msg": "invalid output: malformed"}
     t.send({"t": "quit"})
     assert t.close().exit_code == 0
@@ -186,7 +187,7 @@ def test_oversized_child_output_is_never_forwarded():
     t = sup("oversized_writer")
     handshake(t)
     t.send(GO1)
-    assert t.recv(10).msg == {"t": "error", "id": 5, "kind": "crash",
+    assert t.recv(10).msg == {"t": "error", "id": 30, "kind": "crash",
                               "msg": "invalid output: oversized"}
     t.send({"t": "quit"})
     assert t.close().exit_code == 0
@@ -202,7 +203,7 @@ def test_child_exit_during_turn_is_crash_with_exit_code():
     handshake(t)
     t.send(GO1)
     msg = t.recv(10).msg
-    assert (msg["t"], msg["id"], msg["kind"]) == ("error", 5, "crash")
+    assert (msg["t"], msg["id"], msg["kind"]) == ("error", 30, "crash")
     assert "code 3" in msg["msg"]
     t.send({"t": "quit"})
     assert t.close().exit_code == 0
@@ -435,3 +436,28 @@ def test_supervisor_as_pid_1_plays_and_honours_sigterm():
     assert t.recv(5).error == "eof"
     assert t.close().exit_code == 0
     assert state(pid1) is None and state(child) is None
+
+
+# --- runtime audit hook in child mode (through the supervisor) -----------------------------
+
+@pytest.mark.parametrize("name, termination", [
+    ("sb_exec", "exception"),
+    ("sb_getframe", "exception"),
+    ("sb_gi_frame", "exception"),
+    ("sb_thread", "exception"),
+    ("sb_import_trick", "exception"),
+    ("sb_spoof", "exception"),
+    ("sb_socket_import", "startup_failure"),
+])
+def test_sandbox_blocks_in_child_mode(name, termination):
+    out = play_game(sup(name), sup("random_mover"), GameConfig(**FAST))
+    assert (out.result, out.termination) == ("0-1", termination), out.detail
+    assert "blocked by arena sandbox" in out.detail
+
+
+@pytest.mark.parametrize("name", ["sb_minimax", "sb_lazy_pgn"])
+def test_sandbox_allows_legit_bots_in_child_mode_under_isolated_python(name):
+    white = SubprocessTransport([sys.executable, "-I", str(SUPERVISOR), "--bot", str(FAKE / name),
+                                 "--require-nondumpable"])
+    out = play_game(white, sup("greedy"), GameConfig(**{**FAST, "ply_cap": 10}))
+    assert out.termination in RULE_ENDS, out.detail

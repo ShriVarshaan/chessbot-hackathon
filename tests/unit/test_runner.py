@@ -404,3 +404,87 @@ def test_close_kills_stragglers_left_in_the_group():
         time.sleep(0.02)
     stat = Path(f"/proc/{straggler}/stat")
     assert not stat.exists() or stat.read_text().rsplit(")", 1)[1].split()[0] == "Z"
+
+
+# --- runtime audit hook (sandbox layer in the bot process) ------------------------------
+
+BLOCKED = "blocked by arena sandbox"
+
+
+def _blocked(out, event: str | None = None):
+    assert BLOCKED in out.detail, out.detail
+    if event:
+        assert f"{BLOCKED}: {event}" in out.detail, out.detail
+    out.detail.encode("utf-8")
+
+
+@pytest.mark.parametrize("name, event", [
+    ("sb_exec", "compile"),
+    ("sb_eval", "compile"),
+    ("sb_getframe", "sys._getframe"),
+    ("sb_gi_frame", "object.__getattr__"),
+    ("sb_import_trick", None),           # "import" (ctypes not loaded) or "ctypes.dlopen"
+    ("sb_open_write", "open"),
+])
+def test_sandbox_blocks_mid_game(name, event):
+    out = play(name, "random_mover")
+    assert (out.result, out.termination) == ("0-1", "exception"), out.detail
+    _blocked(out, event)
+
+
+def test_sandbox_blocks_thread_start():
+    # 3.12 raises _thread.start_new_thread, 3.13+ _thread.start_joinable_thread
+    out = play("sb_thread", "random_mover")
+    assert out.termination == "exception", out.detail
+    _blocked(out, "_thread.start_")
+
+
+def test_sandbox_blocks_singledispatch_string_annotation():
+    # If the eval of "(int)" ran, register() would succeed and the game would go on.
+    out = play("sb_singledispatch", "random_mover")
+    assert out.termination == "exception", out.detail
+    if sys.version_info < (3, 14):
+        _blocked(out)
+    else:   # 3.14's annotationlib swallows the hook's RuntimeError in FORWARDREF mode
+        assert BLOCKED in out.detail or "unresolved forward reference" in out.detail
+
+
+def test_sandbox_blocks_forwardref_evaluation():
+    out = play("sb_forwardref", "random_mover")
+    assert out.termination == "exception", out.detail
+    _blocked(out)
+
+
+def test_sandbox_open_write_creates_no_file():
+    probe = Path.cwd() / "sandbox_write_probe.txt"
+    try:
+        out = play("sb_open_write", "random_mover")
+        assert out.termination == "exception"
+        assert not probe.exists()
+    finally:
+        if probe.exists():
+            probe.unlink()
+
+
+def test_sandbox_blocks_socket_import_at_module_level():
+    out = play("sb_socket_import", "random_mover")
+    assert (out.result, out.termination) == ("0-1", "startup_failure"), out.detail
+    _blocked(out, "import")
+
+
+def test_sandbox_survives_spoofing_and_cannot_be_removed():
+    out = play("sb_spoof", "random_mover")
+    assert out.termination == "exception", out.detail
+    _blocked(out, "compile")
+    assert "bot-controlled str" not in out.detail
+
+
+def test_sandbox_allows_lazy_chess_pgn_import_mid_game():
+    out = play("sb_lazy_pgn", "random_mover", ply_cap=8)
+    assert out.termination in RULE_ENDS, out.detail
+
+
+def test_sandbox_allows_minimax_bot_with_dataclass_namedtuple_and_own_module():
+    out = play("sb_minimax", "greedy", ply_cap=10)
+    assert out.termination in RULE_ENDS, out.detail
+    assert_legal_pgn(out)

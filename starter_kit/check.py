@@ -92,12 +92,13 @@ def smoke_test(sub_dir: str) -> bool:
     # (submission plays white?, opening)
     for game_no, (sub_white, opening) in enumerate([(True, 0), (False, 10)], start=1):
         wd, bd = (sub_dir, random_dir) if sub_white else (random_dir, sub_dir)
-        wn, bn = ("your_bot", "random_bot") if sub_white else ("random_bot", "your_bot")
+        wn, bn = ("your bot", "random_bot") if sub_white else ("random_bot", "your bot")
         out = play.run_game(wd, bd, wn, bn, opening=opening, base=30.0, inc=0.5, ply_cap=40,
                             pace=0.0, round_no=game_no)
         mine = play.WHITE if sub_white else play.BLACK
         for line in play.describe(out, game_no, wn):
             print(line)
+        print("  your bot played Black" if not sub_white else "  your bot played White")
         times = play.think_times(out, mine)
         if times:
             print(f"  your move times: slowest {max(times):.2f}s, average "

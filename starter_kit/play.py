@@ -58,8 +58,9 @@ def parse_tc(text: str) -> tuple[float, float]:
 
 
 def opening_for(spec: str, game_no: int, rng: random.Random) -> int:
+    """Opening for one game; the two colours of a pair (games 1+2, 3+4, ...) share it."""
     if spec == "all":
-        return (game_no - 1) % len(OPENINGS) + 1
+        return ((game_no - 1) // 2) % len(OPENINGS) + 1
     if spec == "random":
         return rng.randint(1, len(OPENINGS))
     try:
@@ -69,6 +70,18 @@ def opening_for(spec: str, game_no: int, rng: random.Random) -> int:
     if not 0 <= k <= len(OPENINGS):
         raise UsageError(f"bad --opening {spec!r}; use 0..{len(OPENINGS)}, all or random")
     return k
+
+
+def openings_list(spec: str, games: int, rng: random.Random) -> list[int]:
+    """Opening index per game, drawn once per colour-swapped pair (like the tournament)."""
+    drawn: dict[int, int] = {}
+    out = []
+    for g in range(1, games + 1):
+        pair = (g - 1) // 2
+        if pair not in drawn:
+            drawn[pair] = opening_for(spec, g, rng)
+        out.append(drawn[pair])
+    return out
 
 
 def tail_lines(text: str, n: int = 20) -> list[str]:
@@ -95,7 +108,7 @@ def describe(outcome: GameOutcome, game_no: int, white_name: str) -> list[str]:
     """Lines to print for a finished game: the summary line, and fault details if any."""
     c = outcome.clocks
     lines = [f"Game {game_no}: {white_name} (W) {outcome.result or '*'} {outcome.termination}"
-             f" · {outcome.plies} plies · clocks {c['white']:.1f}s / {c['black']:.1f}s"]
+             f" | {outcome.plies} plies | clocks {c['white']:.1f}s / {c['black']:.1f}s"]
     if outcome.termination in LOSS_REASONS or outcome.termination == "aborted":
         lines.append(f"  detail: {outcome.detail}")
         loser = loser_color(outcome)
@@ -138,7 +151,7 @@ def main(argv: list[str] | None = None) -> int:
         dir_a, dir_b = resolve_bot(args.bot_a), resolve_bot(args.bot_b)
         base, inc = parse_tc(args.tc)
         rng = random.Random(args.seed)
-        openings = [opening_for(args.opening, g, rng) for g in range(1, args.games + 1)]
+        openings = openings_list(args.opening, args.games, rng)
     except UsageError as exc:
         print(f"play.py: error: {exc}", file=sys.stderr)
         return 1

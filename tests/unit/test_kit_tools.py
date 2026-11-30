@@ -140,3 +140,53 @@ def test_check_ignores_pycache_but_reminds(tmp_path):
     r = run(CHECK, bot)
     assert r.returncode == 0, r.stdout
     assert "Delete it before you zip" in r.stdout
+
+
+def _play_module():
+    sys.path.insert(0, str(KIT))
+    try:
+        import play
+        return play
+    finally:
+        sys.path.remove(str(KIT))
+
+
+def test_opening_all_shares_opening_within_colour_pair_and_wraps():
+    import random
+    play = _play_module()
+    o = play.openings_list("all", 22, random.Random(0))
+    assert o[0] == o[1] == 1
+    assert o[2] == o[3] == 2
+    assert o[2] != o[0]
+    assert o[18] == o[19] == 10
+    assert o[20] == o[21] == 1
+
+
+def test_opening_random_is_drawn_once_per_pair():
+    import random
+    play = _play_module()
+    o = play.openings_list("random", 4, random.Random(1))
+    assert o[0] == o[1] and o[2] == o[3]
+    assert all(1 <= k <= 10 for k in o)
+
+
+def test_play_opening_all_pairs_start_with_same_book(tmp_path):
+    out = tmp_path / "o.pgn"
+    r = run(PLAY, BOTS / "random_bot", BOTS / "greedy_bot", "--games", 2, "--opening", "all",
+            "--ply-cap", 8, "--quiet", "--pgn", out)
+    assert r.returncode == 0, r.stdout + r.stderr
+    with open(out, encoding="utf-8") as fh:
+        games = [chess.pgn.read_game(fh), chess.pgn.read_game(fh)]
+    book = [[m.uci() for m in list(g.mainline_moves())[:6]] for g in games]
+    assert book[0] == book[1] == ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "f8c5"]
+
+
+def test_play_separator_is_ascii():
+    r = run(PLAY, BOTS / "random_bot", BOTS / "greedy_bot", "--games", 1, "--quiet", "--ply-cap", 6)
+    assert "ply_cap | 6 plies | clocks" in r.stdout
+
+
+def test_check_labels_your_bot():
+    r = run(CHECK, BOTS / "greedy_bot")
+    assert "Game 1: your bot (W)" in r.stdout
+    assert "Game 2: random_bot (W)" in r.stdout

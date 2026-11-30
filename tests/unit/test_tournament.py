@@ -485,3 +485,229 @@ def test_rerun_of_a_disqualified_teams_game_is_refused(tmp_path):
     t.disqualify("a", "x")
     with pytest.raises(TournamentError, match="disqualified"):
         t.rerun("S1-B1-G1", force=True)
+
+
+# ---------------------------------------------------------------- knockout
+
+def to_knockout(tmp_path, ids, outcome, **kw):
+    """One Swiss round (`outcome` scripts it), then advance into the knockout."""
+    store, t = make(tmp_path, ids, swiss_rounds=1, **kw)
+    t.advance()
+    play_all(store, t, outcome)
+    return store, t, t.advance()
+
+
+def ids_of(specs):
+    return [s.game_id for s in specs]
+
+
+def match(t, mid):
+    return {m.match_id: m for m in t.bracket()}[mid]
+
+
+EIGHT = ["a", "b", "c", "d", "e", "f", "g", "h"]
+HI = {"a", "b", "c", "d"}
+
+
+def test_eight_teams_seed_one_v_eight_and_create_all_quarter_final_games(tmp_path):
+    # Round 1 pairs (a,e) (b,f) (c,g) (d,h); a-d win everything.
+    # Standings: a b c d (Buchholz 0) then e f g h (Buchholz 2) -> seeds in that order.
+    store, t, specs = to_knockout(tmp_path, EIGHT, team_wins(HI))
+    assert store.load_round(Stage.QF, 0) == {"seeds": EIGHT}
+    assert ids_of(specs) == [
+        "QF1-G1", "QF1-G2", "QF2-G1", "QF2-G2", "QF3-G1", "QF3-G2", "QF4-G1", "QF4-G2"]
+    # 1v8, 4v5, 2v7, 3v6; the high seed is White in G1
+    assert [(s.white, s.black) for s in specs[::2]] == [
+        ("a", "h"), ("d", "e"), ("b", "g"), ("c", "f")]
+    assert [(s.white, s.black) for s in specs[1::2]] == [
+        ("h", "a"), ("e", "d"), ("g", "b"), ("f", "c")]
+    q = specs[0]
+    assert (q.stage, q.round, q.match_id, q.opening_index, q.armageddon) == (
+        Stage.QF, 1, "QF1", 5, False)
+    assert t.phase() == "knockout" and t.current() == (Stage.QF, 1)
+    assert t.advance() == []
+
+
+def test_armageddon_is_enqueued_exactly_once_and_black_high_seed_draw_advances(tmp_path):
+    store, t, _ = to_knockout(tmp_path, EIGHT, team_wins(HI))
+
+    def qf(spec):
+        return DRAW if spec.match_id == "QF1" else team_wins(HI)(spec)
+
+    first = queued(store)
+    finish(store, t, first[0], qf(first[0]))                 # QF1-G1 drawn
+    assert t.advance() == []                                 # one game is not a tied match
+    for s in first[1:]:
+        finish(store, t, s, qf(s))
+    arm = t.advance()
+    assert len(arm) == 1
+    a = arm[0]
+    assert (a.game_id, a.match_id, a.white, a.black, a.opening_index, a.armageddon, a.stage,
+            a.round) == ("QF1-ARM", "QF1", "h", "a", 9, True, Stage.QF, 1)
+    assert (a.tc_white, a.tc_black) == (TimeControl(30.0, 0.5), TimeControl(20.0, 0.5))
+    assert t.advance() == []                                 # exactly once
+    assert [s.game_id for s, _ in store.games() if s.game_id == "QF1-ARM"] == ["QF1-ARM"]
+    assert match(t, "QF1").winner is None
+    assert t.current() == (Stage.QF, 1)
+    with pytest.raises(TournamentError, match="Armageddon"):
+        t.rerun("QF1-G1")
+
+    finish(store, t, a, DRAW)                                # draw -> Black (the high seed a)
+    assert match(t, "QF1").winner == "a"
+    sf = t.advance()
+    # QF winners a, d, b, c -> SF1 a v d, SF2 b v c (high seed White in G1), opening 6
+    assert ids_of(sf) == ["SF1-G1", "SF1-G2", "SF2-G1", "SF2-G2"]
+    assert [(s.white, s.black, s.opening_index, s.round) for s in sf[::2]] == [
+        ("a", "d", 6, 2), ("b", "c", 6, 2)]
+    assert t.current() == (Stage.SF, 2)
+
+
+def test_six_teams_top_two_get_quarter_final_byes(tmp_path):
+    # Round 1 pairs (a,d) (b,e) (c,f); a-c win -> seeds a b c d e f (Buchholz 0 then 2).
+    store, t, specs = to_knockout(tmp_path, ["a", "b", "c", "d", "e", "f"],
+                                  team_wins({"a", "b", "c"}))
+    assert ids_of(specs) == ["QF2-G1", "QF2-G2", "QF4-G1", "QF4-G2"]
+    assert [(s.white, s.black) for s in specs[::2]] == [("d", "e"), ("c", "f")]
+    assert match(t, "QF1").winner == "a" and match(t, "QF3").winner == "b"
+    assert match(t, "QF1").low_seed is None
+    play_all(store, t, team_wins({"d", "c"}))
+    sf = t.advance()
+    assert [(s.game_id, s.white, s.black) for s in sf[::2]] == [
+        ("SF1-G1", "a", "d"), ("SF2-G1", "b", "c")]
+
+
+def test_dq_in_the_knockout_advances_the_opponent_and_forfeits_remaining_games(tmp_path):
+    # Round 1 pairs (a,c) (b,d); a and b win. Seeds a b c d -> SF1 a v d, SF2 b v c.
+    store, t, specs = to_knockout(tmp_path, ["a", "b", "c", "d"], team_wins({"a", "b"}))
+    assert ids_of(specs) == ["SF1-G1", "SF1-G2", "SF2-G1", "SF2-G2"]
+    assert t.current() == (Stage.SF, 2)
+    assert t.disqualify("d", "illegal collusion") == ["SF1-G1", "SF1-G2"]
+    assert result_of(store, "SF1-G1").result == "1-0"        # a is White in G1
+    assert result_of(store, "SF1-G2").result == "0-1"        # d was White; a (Black) wins
+    assert result_of(store, "SF1-G2").termination is Termination.FORFEIT
+    assert match(t, "SF1").winner == "a"
+    assert t.advance() == []                                 # the final waits for SF2
+    play_all(store, t, team_wins({"c"}))
+    final = t.advance()
+    assert [(s.game_id, s.white, s.black, s.opening_index) for s in final] == [
+        ("F-G1", "a", "c", 7), ("F-G2", "c", "a", 7), ("F-G3", "a", "c", 8), ("F-G4", "c", "a", 8)]
+    assert t.current() == (Stage.FINAL, 3)
+
+
+def test_dq_mid_match_forfeits_the_rest_and_the_armageddon_too(tmp_path):
+    store, t, _ = to_knockout(tmp_path, ["a", "b", "c", "d"], team_wins({"a", "b"}))
+    finish(store, t, queued(store)[0], "0-1")                # SF1-G1: d beat a
+    assert t.disqualify("d", "x") == ["SF1-G2"]
+    # 1-1 now: the Armageddon is created by advance and forfeited at once, so nothing new to play
+    assert t.advance() == []
+    arm = result_of(store, "SF1-ARM")
+    assert (arm.white, arm.black, arm.result, arm.termination) == (
+        "d", "a", "0-1", Termination.FORFEIT)
+    assert match(t, "SF1").winner == "a"
+    assert [s.game_id for s in queued(store)] == ["SF2-G1", "SF2-G2"]
+
+
+def test_a_team_dq_d_before_its_next_stage_exists_forfeits_that_match_on_creation(tmp_path):
+    store, t, _ = to_knockout(tmp_path, ["a", "b", "c", "d"], team_wins({"a", "b"}))
+    play_all(store, t, lambda s: "1-0" if s.white in ("a", "b") else "0-1")  # a and b win SFs
+    t.disqualify("a", "x")                                   # all of a's games are done
+    assert t.advance() == []                                 # F created and forfeited: b wins
+    assert [r.result for r in store.results() if r.game_id.startswith("F-")] == [
+        "0-1", "1-0", "0-1", "1-0"]
+    assert t.champion() == "b"
+    assert t.phase() == "done" and t.current() == (Stage.FINAL, 3)
+
+
+def test_two_disqualified_finalists_do_not_deadlock_the_bracket(tmp_path):
+    store, t, _ = to_knockout(tmp_path, ["a", "b", "c", "d"], team_wins({"a", "b"}))
+    play_all(store, t, lambda s: "1-0" if s.white in ("a", "b") else "0-1")
+    t.disqualify("a", "x")
+    t.disqualify("b", "y")
+    t.advance()
+    assert t.champion() == "a"                               # high seed by convention
+
+
+def test_forced_knockout_rerun_keeps_later_matches_and_refuses_without_force(tmp_path):
+    store, t, _ = to_knockout(tmp_path, EIGHT, team_wins(HI))
+    play_all(store, t, team_wins(HI))
+    sf = t.advance()
+    assert len(sf) == 4
+    with pytest.raises(TournamentError, match="later"):
+        t.rerun("QF1-G1")
+    t.rerun("QF1-G1", force=True)
+    t.rerun("QF1-G2", force=True)
+    assert match(t, "QF1").winner is None
+    finish(store, t, queued(store)[0], "0-1")                # h now beats a in G1 ...
+    finish(store, t, queued(store)[0], "1-0")                # ... and in G2 (h is White)
+    assert match(t, "QF1").winner == "h"
+    assert (match(t, "SF1").high_seed, match(t, "SF1").low_seed) == ("a", "d")   # kept
+    assert t.advance() == []
+
+
+def test_champion_after_the_final_with_a_tie_going_to_armageddon(tmp_path):
+    store, t, _ = to_knockout(tmp_path, ["a", "b", "c", "d"], team_wins({"a", "b"}))
+    play_all(store, t, lambda s: "1-0" if s.white in ("a", "b") else "0-1")   # a, b win SFs
+    final = t.advance()
+    assert [(s.white, s.black) for s in final[::2]] == [("a", "b"), ("a", "b")]
+    assert t.champion() is None and t.phase() == "knockout"
+    for s in final:                                          # White wins every game: a 2, b 2
+        finish(store, t, s, "1-0")
+    arm = t.advance()
+    assert ids_of(arm) == ["F-ARM"] and (arm[0].white, arm[0].black) == ("b", "a")
+    finish(store, t, arm[0], "1-0")                          # White (b) wins the Armageddon
+    assert t.champion() == "b"
+    assert t.phase() == "done"
+    assert t.advance() == []
+    assert store.get_control()["phase"] == "done"
+
+
+def test_display_standings_and_bracket_carry_team_names(tmp_path):
+    names = {t: f"Team {t.upper()}" for t in "abcdef"}
+    store, t, _ = to_knockout(tmp_path, list("abcdef"), team_wins({"a", "b", "c"}), names=names)
+    rows = t.display_standings()
+    assert rows[0] == {"rank": 1, "team_id": "a", "score": 2.0, "buchholz": 0.0,
+                       "head_to_head": None, "sonneborn_berger": 0.0, "wins": 2,
+                       "draw_order": 0, "name": "Team A"}
+    assert [r["name"] for r in rows] == ["Team A", "Team B", "Team C", "Team D", "Team E", "Team F"]
+    br = t.display_bracket()
+    m = {x["match_id"]: x for x in br["matches"]}
+    assert m["QF1"] == {"match_id": "QF1", "stage": "qf", "high_seed": "a", "high_name": "Team A",
+                        "low_seed": None, "low_name": None, "score": [0.0, 0.0], "winner": "a"}
+    assert (m["QF2"]["high_name"], m["QF2"]["low_name"]) == ("Team D", "Team E")
+    assert m["SF1"]["high_name"] is None
+
+
+def test_display_bracket_is_none_before_the_knockout(tmp_path):
+    store, t = make(tmp_path, ["a", "b"])
+    assert t.display_bracket() is None and t.bracket() is None
+
+
+def test_knockout_uses_configured_time_controls(tmp_path):
+    store, t, specs = to_knockout(tmp_path, ["a", "b", "c", "d"], team_wins({"a", "b"}),
+                                  base=10.0, increment=0.25, ply_cap=99,
+                                  armageddon_white_base=11.0, armageddon_black_base=7.0)
+    assert (specs[0].tc_white, specs[0].ply_cap) == (TimeControl(10.0, 0.25), 99)
+    finish(store, t, specs[0], DRAW)
+    finish(store, t, specs[1], DRAW)
+    play_all(store, t, team_wins({"b"}))
+    arm = t.advance()[0]
+    assert (arm.game_id, arm.tc_white, arm.tc_black, arm.ply_cap) == (
+        "SF1-ARM", TimeControl(11.0, 0.25), TimeControl(7.0, 0.25), 99)
+
+
+def test_two_eligible_teams_play_straight_to_the_final(tmp_path):
+    store, t, specs = to_knockout(tmp_path, ["a", "b"], team_wins({"a"}))
+    assert [(s.game_id, s.white, s.black) for s in specs] == [
+        ("F-G1", "a", "b"), ("F-G2", "b", "a"), ("F-G3", "a", "b"), ("F-G4", "b", "a")]
+    play_all(store, t, team_wins({"a"}))
+    assert t.champion() == "a" and t.phase() == "done"
+
+
+def test_knockout_needs_two_eligible_teams(tmp_path):
+    store, t = make(tmp_path, ["a", "b", "c"], swiss_rounds=1)
+    t.advance()
+    play_all(store, t, lambda s: DRAW)
+    t.disqualify("a", "x")
+    t.disqualify("b", "y")
+    with pytest.raises(TournamentError):
+        t.advance()

@@ -133,7 +133,14 @@ class Tournament:
         with self._lock:
             if self._seeds() is None:
                 return (Stage.SWISS, max(self._swiss_rounds_stored(), default=0))
-            raise NotImplementedError
+            if self.champion() is not None:
+                return (Stage.FINAL, _KO_ROUND[Stage.FINAL])
+            ko = [s for s, _ in self.store.games() if s.stage is not Stage.SWISS]
+            if ko:
+                latest = max(ko, key=lambda s: _KO_ROUND[s.stage])
+                return (latest.stage, _KO_ROUND[latest.stage])
+            first = self._build_bracket()[0].stage
+            return (first, _KO_ROUND[first])
 
     # ------------------------------------------------------------ swiss: specs and entries
     def _swiss_specs(self, r: int, payload: dict) -> list[GameSpec]:
@@ -250,6 +257,8 @@ class Tournament:
 
     # ------------------------------------------------------------ advance
     def advance(self) -> list[GameSpec]:
+        """Create whatever work the current state allows; returns the specs this call added
+        that are still queued (a game forfeited the moment it is created is not returned)."""
         with self._lock:
             added: list[GameSpec] = []
             if self._seeds() is None:
@@ -257,19 +266,22 @@ class Tournament:
                 last = max(rounds, default=0)
                 if last == 0:
                     self._pair_round(1)
-                elif last < self._swiss_rounds and self._round_complete(last):
-                    self._pair_round(last + 1)
+                elif self._round_complete(last):
+                    if last < self._swiss_rounds:
+                        self._pair_round(last + 1)
+                    else:
+                        self._start_knockout()
             added.extend(self._ensure_swiss_games())
             dq = self._dq()
             if dq:      # finish forfeits an earlier crash left half done
                 self._forfeit_queued_games(
                     dq, lambda loser: f"{loser} disqualified: {self.store.disqualified()[loser]}",
                     stages={Stage.SWISS})
-            ctl = self.store.get_control()
-            if ctl.get("phase") != self.phase():
+            if self._seeds() is not None:
+                self._advance_knockout(added)
+            if self.store.get_control().get("phase") != self.phase():
                 self.store.set_control(phase=self.phase())
-            return [s for s in added
-                    if self._status(s.game_id) is GameStatus.QUEUED]
+            return [s for s in added if self._status(s.game_id) is GameStatus.QUEUED]
 
     def _status(self, game_id: str) -> GameStatus:
         for s, st in self.store.games():
@@ -375,9 +387,145 @@ class Tournament:
             return "this match's Armageddon"
         return None
 
-    # ------------------------------------------------------------ the rest (later)
-    def bracket(self):
-        raise NotImplementedError
+    # ------------------------------------------------------------ knockout
+    def _start_knockout(self) -> None:
+        dq = self._dq()
+        seeds = [r.team_id for r in self.standings() if r.team_id not in dq][: self._ko_size]
+        if len(seeds) < 2:
+            raise TournamentError("knockout needs at least 2 eligible teams")
+        self.store.save_round(Stage.QF, 0, {"seeds": seeds})
 
-    def champion(self):
-        return None
+    def _cfg_spec(self, spec: GameSpec) -> GameSpec:
+        """knockout.py builds specs with default clocks; apply the configured ones."""
+        if spec.armageddon:
+            return dataclasses.replace(spec, tc_white=self._arm_white, tc_black=self._arm_black,
+                                       ply_cap=self._ply_cap)
+        return dataclasses.replace(spec, tc_white=self._tc, tc_black=self._tc,
+                                   ply_cap=self._ply_cap)
+
+    @staticmethod
+    def _route(m: MatchState, results: list[GameResult]) -> None:
+        teams = {m.high_seed, m.low_seed}
+        mine = [r for r in results if {r.white, r.black} == teams]
+        regular = sorted((r for r in mine if not r.game_id.endswith("-ARM")),
+                         key=lambda r: int(r.game_id.rsplit("-G", 1)[1]))
+        arm = [r for r in mine if r.game_id.endswith("-ARM")]
+        try:
+            for r in regular:
+                knockout.record(m, r)
+            # a stale Armageddon (its match was reopened by a forced rerun) is ignored
+            if arm and knockout.match_status(m) == "needs_armageddon":
+                knockout.record(m, arm[0])
+        except ValueError as e:
+            raise TournamentError(f"match {m.match_id}: {e}") from e
+
+    def _build_bracket(self) -> list[MatchState]:
+        """Rebuild the bracket from the stored seeds plus the recorded results."""
+        bracket = knockout.build_bracket(self._seeds(), self._ko_size)
+        by_id = {m.match_id: m for m in bracket}
+        g1 = {s.match_id: s for s, _ in self.store.games()
+              if s.game_id.endswith("-G1") and s.stage is not Stage.SWISS}
+        by_match: dict[str, list[GameResult]] = defaultdict(list)
+        for r in self.store.results():
+            mid = r.game_id.rsplit("-", 1)[0]
+            if mid in by_id:
+                by_match[mid].append(r)
+        for m in bracket:       # later matches keep the teams their games were created with
+            if m.high_seed is None and m.low_seed is None and m.match_id in g1:
+                m.high_seed, m.low_seed = g1[m.match_id].white, g1[m.match_id].black
+        routed: set[str] = set()
+        while True:
+            for m in bracket:
+                if m.match_id not in routed and m.high_seed and m.low_seed:
+                    routed.add(m.match_id)
+                    self._route(m, by_match[m.match_id])
+            if not knockout.advance(bracket):
+                return bracket
+
+    def _missing_knockout_specs(self, bracket: list[MatchState]) -> list[GameSpec]:
+        want: list[GameSpec] = []
+        previous_decided = True
+        for stage in _KO_STAGES:
+            matches = [m for m in bracket if m.stage is stage]
+            if not matches:
+                continue
+            if not previous_decided:
+                break
+            for m in matches:
+                want.extend(self._cfg_spec(g) for g in knockout.match_games(m))
+            previous_decided = all(knockout.match_status(m) == "decided" for m in matches)
+        for m in bracket:
+            if knockout.match_status(m) == "needs_armageddon":
+                want.append(self._cfg_spec(knockout.armageddon_game(m)))
+        existing = {s.game_id for s, _ in self.store.games()}
+        return [s for s in want if s.game_id not in existing]
+
+    def _forfeit_dq_matches(self, bracket: list[MatchState]) -> bool:
+        """Forfeit the unstarted games of every open match that has a disqualified team.
+        The other team wins; if both are disqualified the high seed does."""
+        dq = self.store.disqualified()
+        if not dq:
+            return False
+        changed = False
+        ko_games = [(s, st) for s, st in self.store.games() if s.stage is not Stage.SWISS]
+        for m in bracket:
+            if m.high_seed is None or m.low_seed is None:
+                continue
+            if m.high_seed not in dq and m.low_seed not in dq:
+                continue
+            if knockout.match_status(m) == "decided":
+                continue
+            high_out = m.high_seed in dq and m.low_seed not in dq
+            winner, loser = ((m.low_seed, m.high_seed) if high_out
+                             else (m.high_seed, m.low_seed))
+            for spec, st in ko_games:
+                if spec.match_id == m.match_id and st in (
+                        GameStatus.QUEUED, GameStatus.NEEDS_ADMIN):
+                    self._record_forfeit(
+                        spec, winner, f"{loser} disqualified: {dq.get(loser, 'by organiser')}")
+                    changed = True
+        return changed
+
+    def _advance_knockout(self, added: list[GameSpec]) -> None:
+        for _ in range(64):         # each pass either forfeits something or ends the loop
+            bracket = self._build_bracket()
+            new = self._missing_knockout_specs(bracket)
+            if new:
+                self.store.add_games(new)
+                added.extend(new)
+            if not self._forfeit_dq_matches(bracket):
+                return
+        raise TournamentError("knockout did not settle")      # pragma: no cover
+
+    def bracket(self) -> list[MatchState] | None:
+        with self._lock:
+            return self._build_bracket() if self._seeds() is not None else None
+
+    def champion(self) -> str | None:
+        with self._lock:
+            bracket = self.bracket()
+            if bracket is None:
+                return None
+            return {m.match_id: m for m in bracket}["F"].winner
+
+    # ------------------------------------------------------------ display
+    def display_standings(self) -> list[dict]:
+        with self._lock:
+            names = {t.team_id: t.name for t in self.store.teams()}
+            return [{**dataclasses.asdict(r), "name": names.get(r.team_id)}
+                    for r in self.standings()]
+
+    def display_bracket(self) -> dict | None:
+        with self._lock:
+            bracket = self.bracket()
+            if bracket is None:
+                return None
+            names = {t.team_id: t.name for t in self.store.teams()}
+            out = []
+            for m in knockout.bracket_json(bracket)["matches"]:
+                out.append({
+                    "match_id": m["match_id"], "stage": m["stage"],
+                    "high_seed": m["high_seed"], "high_name": names.get(m["high_seed"]),
+                    "low_seed": m["low_seed"], "low_name": names.get(m["low_seed"]),
+                    "score": m["score"], "winner": m["winner"]})
+            return {"matches": out}

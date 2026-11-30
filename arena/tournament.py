@@ -260,6 +260,11 @@ class Tournament:
                 elif last < self._swiss_rounds and self._round_complete(last):
                     self._pair_round(last + 1)
             added.extend(self._ensure_swiss_games())
+            dq = self._dq()
+            if dq:      # finish forfeits an earlier crash left half done
+                self._forfeit_queued_games(
+                    dq, lambda loser: f"{loser} disqualified: {self.store.disqualified()[loser]}",
+                    stages={Stage.SWISS})
             ctl = self.store.get_control()
             if ctl.get("phase") != self.phase():
                 self.store.set_control(phase=self.phase())
@@ -280,6 +285,95 @@ class Tournament:
             self.store.log_event("game_result", {
                 "game_id": result.game_id, "result": result.result,
                 "termination": result.termination.value})
+
+    # ------------------------------------------------------------ forfeits
+    def _record_forfeit(self, spec: GameSpec, winner: str, reason: str) -> None:
+        res = forfeit_result(spec.game_id, winner, spec.white, spec.black, reason)
+        try:
+            self.store.record_result(res, forfeit_pgn(res), {"reason": reason})
+        except StoreError:
+            # lost a race with the scheduler recording the same game; fine if it is done now
+            if self._status(spec.game_id) is not GameStatus.DONE:
+                raise
+
+    def _forfeit_queued_games(self, teams: set[str], reason_for, stages=None,
+                              include_needs_admin: bool = False) -> list[str]:
+        """Forfeit every unstarted game that involves one of `teams`; the other side wins."""
+        done = []
+        for spec, st in self.store.games():
+            if stages is not None and spec.stage not in stages:
+                continue
+            if not ({spec.white, spec.black} & teams):
+                continue
+            if st is GameStatus.QUEUED or (include_needs_admin and st is GameStatus.NEEDS_ADMIN):
+                loser = spec.white if spec.white in teams else spec.black
+                winner = spec.black if loser == spec.white else spec.white
+                self._record_forfeit(spec, winner, reason_for(loser))
+                done.append(spec.game_id)
+        return done
+
+    # ------------------------------------------------------------ disqualify
+    def disqualify(self, team_id: str, reason: str, void: bool = False) -> list[str]:
+        with self._lock:
+            if team_id not in {t.team_id for t in self.store.teams()}:
+                raise TournamentError(f"unknown team {team_id}")
+            self.store.set_disqualified(team_id, reason)
+            note = f"{team_id} disqualified: {reason}"
+            affected: set[str] = set()
+            if void:
+                for spec, st in self.store.games(stage=Stage.SWISS):
+                    if team_id in (spec.white, spec.black) and st is GameStatus.DONE:
+                        self.store.void_game(spec.game_id, note)
+                        affected.add(spec.game_id)
+            affected.update(self._forfeit_queued_games(
+                {team_id}, lambda _loser: note, include_needs_admin=True))
+            for spec, st in self.store.games():
+                if st is GameStatus.RUNNING and team_id in (spec.white, spec.black):
+                    affected.add(spec.game_id)      # the scheduler aborts and forfeits these
+            ordered = [s.game_id for s, _ in self.store.games() if s.game_id in affected]
+            self.store.log_event("disqualify", {
+                "team_id": team_id, "reason": reason, "void": void, "games": ordered})
+            return ordered
+
+    # ------------------------------------------------------------ rerun
+    def rerun(self, game_id: str, force: bool = False) -> None:
+        with self._lock:
+            games = {s.game_id: (s, st) for s, st in self.store.games()}
+            if game_id not in games:
+                raise TournamentError(f"unknown game {game_id}")
+            spec, st = games[game_id]
+            if st not in (GameStatus.DONE, GameStatus.NEEDS_ADMIN):
+                raise TournamentError(
+                    f"cannot rerun {game_id}: status is {st.value}, only done or needs_admin")
+            dq = self._dq() & {spec.white, spec.black}
+            if dq:
+                raise TournamentError(
+                    f"cannot rerun {game_id}: {sorted(dq)[0]} is disqualified")
+            if not force:
+                later = self._later_work(spec, games)
+                if later:
+                    raise TournamentError(
+                        f"cannot rerun {game_id}: {later} already exists "
+                        f"(use force to keep the later pairings and rerun anyway)")
+            if st is GameStatus.DONE:
+                self.store.void_game(game_id, "rerun")
+            self.store.requeue(game_id)
+            self.store.log_event("rerun", {"game_id": game_id, "force": force})
+
+    def _later_work(self, spec: GameSpec, games: dict) -> str | None:
+        """A description of work that depends on `spec`'s result, or None."""
+        if spec.stage is Stage.SWISS:
+            if any(r > spec.round for r in self._swiss_rounds_stored()):
+                return "a later Swiss round"
+            if self._seeds() is not None:
+                return "the knockout"
+            return None
+        mine = _KO_ROUND[spec.stage]
+        if any(s.stage is not Stage.SWISS and _KO_ROUND[s.stage] > mine for s, _ in games.values()):
+            return "a later knockout stage"
+        if not spec.armageddon and f"{spec.match_id}-ARM" in games:
+            return "this match's Armageddon"
+        return None
 
     # ------------------------------------------------------------ the rest (later)
     def bracket(self):

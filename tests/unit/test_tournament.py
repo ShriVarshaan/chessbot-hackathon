@@ -285,3 +285,203 @@ def test_forfeit_result_and_minimal_pgn():
     game = chess.pgn.read_game(io.StringIO(pgn))
     assert game.headers["Result"] == "0-1"
     assert game.headers["White"] == "d" and game.headers["Black"] == "a"
+
+
+# ---------------------------------------------------------------- disqualify (swiss)
+
+def status_of(store, gid):
+    return {s.game_id: st for s, st in store.games()}[gid]
+
+
+def result_of(store, gid):
+    return {r.game_id: r for r in store.results()}[gid]
+
+
+def test_dq_before_round_one_excludes_the_team_from_pairing(tmp_path):
+    store, t = make(tmp_path, ["a", "b", "c", "d"])
+    assert t.disqualify("d", "no show") == []
+    t.advance()
+    assert store.load_round(Stage.SWISS, 1) == {"pairings": [["a", "b"]], "bye": "c"}
+    assert store.disqualified() == {"d": "no show"}
+
+
+def test_dq_unknown_team_is_an_error(tmp_path):
+    store, t = make(tmp_path, ["a", "b"])
+    with pytest.raises(TournamentError):
+        t.disqualify("zz", "x")
+
+
+def test_dq_before_round_two_keeps_past_results_and_listing(tmp_path):
+    store, t = make(tmp_path, ["a", "b", "c", "d"], swiss_rounds=2)
+    t.advance()
+    play_all(store, t, team_wins({"a"}))     # round 1: (a,c): a wins twice; (b,d): two draws
+    assert t.disqualify("c", "rule breach") == []
+    t.advance()
+    # round 2 ranking a(2) b(1) d(1): d is lowest, takes the bye; a-b with b White
+    assert store.load_round(Stage.SWISS, 2) == {"pairings": [["b", "a"]], "bye": "d"}
+    # the DQ'd team's completed round-1 game still counts for its opponent, and it stays listed
+    r1 = [e for e in t.round_entries() if e.round == 1]
+    assert RoundEntry("a", 1, "c", 2.0, True, 2) in r1
+    assert RoundEntry("c", 1, "a", 0.0, True, 0) in r1
+    last = t.standings()[-1]
+    assert (last.team_id, last.rank, last.score) == ("c", 4, 0.0)
+
+
+def test_dq_after_round_three_is_paired_turns_queued_games_into_forfeit_wins(tmp_path):
+    store, t = make(tmp_path, ["a", "b", "c", "d"], swiss_rounds=3)
+    t.advance()
+    play_all(store, t, lambda s: DRAW)                  # round 1: (a,c) (b,d)
+    t.advance()
+    assert store.load_round(Stage.SWISS, 2) == {"pairings": [["b", "a"], ["d", "c"]], "bye": None}
+    play_all(store, t, lambda s: DRAW)
+    t.advance()
+    assert store.load_round(Stage.SWISS, 3) == {"pairings": [["a", "d"], ["c", "b"]], "bye": None}
+
+    affected = t.disqualify("a", "plagiarism")
+    assert affected == ["S3-B1-G1", "S3-B1-G2"]
+    g1, g2 = result_of(store, "S3-B1-G1"), result_of(store, "S3-B1-G2")
+    assert (g1.result, g1.termination, g1.white, g1.black) == ("0-1", Termination.FORFEIT, "a", "d")
+    assert (g2.result, g2.termination, g2.white, g2.black) == ("1-0", Termination.FORFEIT, "d", "a")
+    assert "plagiarism" in g1.detail
+    assert status_of(store, "S3-B1-G1") is GameStatus.DONE
+    pgn = (store.dir / "pgn" / "S3-B1-G1.pgn").read_text()
+    assert '[Termination "forfeit"]' in pgn and '[Result "0-1"]' in pgn
+    assert "plagiarism" in (store.dir / "games" / "S3-B1-G1.json").read_text()
+    assert [s.game_id for s in queued(store)] == ["S3-B2-G1", "S3-B2-G2"]
+
+    play_all(store, t, lambda s: DRAW)                  # the other board is a normal draw pair
+    r3 = [e for e in t.round_entries() if e.round == 3]
+    assert r3 == [
+        RoundEntry("a", 3, "d", 0.0, False, 0), RoundEntry("d", 3, "a", 2.0, False, 0),
+        RoundEntry("c", 3, "b", 1.0, True, 0), RoundEntry("b", 3, "c", 1.0, True, 0)]
+    rows = t.standings()
+    # Final scores: d 4, b 3, c 3, a 2.  d's forfeit round is unplayed, so it counts as a virtual
+    # opponent with d's own score: Buchholz d = 3 (b) + 3 (c) + 4 = 10, not 3 + 3 + 2.
+    assert [(r.team_id, r.score, r.buchholz) for r in rows] == [
+        ("d", 4.0, 10.0), ("b", 3.0, 9.0), ("c", 3.0, 9.0), ("a", 2.0, 8.0)]
+    assert [r.rank for r in rows] == [1, 2, 3, 4]
+
+
+def test_dq_with_void_gives_past_opponents_the_bye_value(tmp_path):
+    store, t = make(tmp_path, ["a", "b", "c", "d", "e", "f"], swiss_rounds=2)
+    t.advance()                                          # (a,d) (b,e) (c,f), hi White
+    play_all(store, t, team_wins({"a", "f"}))            # a beats d, b-e draw, f beats c
+    assert [(r.team_id, r.score) for r in t.standings()][:2] == [("a", 2.0), ("f", 2.0)]
+
+    affected = t.disqualify("a", "cheated", void=True)
+    assert affected == ["S1-B1-G1", "S1-B1-G2"]
+    assert status_of(store, "S1-B1-G1") is GameStatus.VOID
+    assert status_of(store, "S1-B1-G2") is GameStatus.VOID
+    assert t.round_entries() == [
+        RoundEntry("a", 1, None, 0.0, False, 0), RoundEntry("d", 1, None, 1.0, False, 0),
+        RoundEntry("b", 1, "e", 1.0, True, 0), RoundEntry("e", 1, "b", 1.0, True, 0),
+        RoundEntry("c", 1, "f", 0.0, True, 0), RoundEntry("f", 1, "c", 2.0, True, 2)]
+    # f 2.0 (B 0). b, e, d on 1.0 with B 1 each; SB b = e = 1, d = 0 (unplayed).
+    # c 0.0 (B 2, it lost to f), a 0.0 (B 0).
+    assert [(r.team_id, r.score, r.buchholz, r.sonneborn_berger) for r in t.standings()] == [
+        ("f", 2.0, 0.0, 0.0), ("b", 1.0, 1.0, 1.0), ("e", 1.0, 1.0, 1.0),
+        ("d", 1.0, 1.0, 0.0), ("c", 0.0, 2.0, 0.0), ("a", 0.0, 0.0, 0.0)]
+
+    t.advance()
+    assert store.load_round(Stage.SWISS, 2) == {
+        "pairings": [["f", "b"], ["d", "e"]], "bye": "c"}
+
+
+def test_dq_with_void_and_an_unstarted_game_still_voids_the_pairing(tmp_path):
+    store, t = make(tmp_path, ["a", "b", "c", "d"], swiss_rounds=2)
+    t.advance()                                          # (a,c) (b,d)
+    finish(store, t, queued(store)[0], "1-0")            # S1-B1-G1 played, G2 still queued
+    affected = t.disqualify("c", "x", void=True)
+    assert affected == ["S1-B1-G1", "S1-B1-G2"]
+    assert status_of(store, "S1-B1-G1") is GameStatus.VOID
+    assert status_of(store, "S1-B1-G2") is GameStatus.DONE      # forfeit win for a
+    play_all(store, t, lambda s: DRAW)
+    assert [e for e in t.round_entries() if e.team_id in ("a", "c")] == [
+        RoundEntry("a", 1, None, 1.0, False, 0), RoundEntry("c", 1, None, 0.0, False, 0)]
+
+
+def test_dq_returns_running_games_and_scheduler_forfeit_completes_the_round(tmp_path):
+    store, t = make(tmp_path, ["a", "b", "c", "d"], swiss_rounds=2)
+    t.advance()
+    running = store.claim_next(1)[0]
+    assert running.game_id == "S1-B1-G1"
+    affected = t.disqualify("a", "x")
+    assert affected == ["S1-B1-G1", "S1-B1-G2"]
+    assert status_of(store, "S1-B1-G1") is GameStatus.RUNNING     # left to the scheduler
+    assert status_of(store, "S1-B1-G2") is GameStatus.DONE
+    res = forfeit_result("S1-B1-G1", "c", running.white, running.black, "x")
+    store.record_result(res, forfeit_pgn(res), {"reason": "x"})
+    t.on_result(res)
+    play_all(store, t, lambda s: DRAW)
+    assert RoundEntry("c", 1, "a", 2.0, False, 0) in t.round_entries()
+    assert len(t.advance()) == 2 and store.load_round(Stage.SWISS, 2)["bye"] == "d"
+
+
+def test_advance_finishes_forfeits_a_crash_left_undone(tmp_path):
+    store, t = make(tmp_path, ["a", "b", "c", "d"], swiss_rounds=2)
+    t.advance()
+    store.set_disqualified("a", "crashed before forfeiting")
+    t.advance()
+    assert result_of(store, "S1-B1-G1").termination is Termination.FORFEIT
+    assert result_of(store, "S1-B1-G2").termination is Termination.FORFEIT
+    assert [s.game_id for s in queued(store)] == ["S1-B2-G1", "S1-B2-G2"]
+
+
+# ---------------------------------------------------------------- rerun
+
+def test_rerun_while_round_is_open_voids_then_requeues_and_standings_follow(tmp_path):
+    store, t = make(tmp_path, ["a", "b", "c", "d"], swiss_rounds=3)
+    t.advance()
+    play_all(store, t, team_wins({"a"}))                 # a beats c twice; b-d draw twice
+    assert [(r.team_id, r.score) for r in t.standings()] == [
+        ("a", 2.0), ("b", 1.0), ("d", 1.0), ("c", 0.0)]
+    t.rerun("S1-B1-G1")                                  # round 2 not paired yet
+    assert status_of(store, "S1-B1-G1") is GameStatus.QUEUED
+    assert [r.game_id for r in store.results()] == ["S1-B1-G2", "S1-B2-G1", "S1-B2-G2"]
+    assert t.round_entries() == []                       # round 1 is open again
+    assert [(r.team_id, r.score) for r in t.standings()] == [
+        ("a", 0.0), ("b", 0.0), ("c", 0.0), ("d", 0.0)]
+    assert t.advance() == []                             # round 2 must wait
+    finish(store, t, queued(store)[0], DRAW)             # re-played: a drew G1, still won G2
+    assert [(r.team_id, r.score) for r in t.standings()] == [
+        ("a", 1.5), ("b", 1.0), ("d", 1.0), ("c", 0.5)]
+
+
+def test_rerun_is_refused_once_the_next_round_is_paired_unless_forced(tmp_path):
+    store, t = make(tmp_path, ["a", "b", "c", "d"], swiss_rounds=3)
+    t.advance()
+    play_all(store, t, lambda s: DRAW)
+    t.advance()
+    before = store.load_round(Stage.SWISS, 2)
+    with pytest.raises(TournamentError, match="later"):
+        t.rerun("S1-B1-G1")
+    assert status_of(store, "S1-B1-G1") is GameStatus.DONE
+    t.rerun("S1-B1-G1", force=True)
+    assert status_of(store, "S1-B1-G1") is GameStatus.QUEUED
+    assert store.load_round(Stage.SWISS, 2) == before       # later pairings are kept
+    assert t.advance() == []
+
+
+def test_rerun_only_from_done_or_needs_admin(tmp_path):
+    store, t = make(tmp_path, ["a", "b", "c", "d"])
+    t.advance()
+    with pytest.raises(TournamentError):                    # queued
+        t.rerun("S1-B1-G1")
+    with pytest.raises(TournamentError):                    # unknown
+        t.rerun("S9-B9-G1")
+    store.claim_next(1)
+    with pytest.raises(TournamentError):                    # running
+        t.rerun("S1-B1-G1")
+    store.mark_aborted("S1-B1-G1", "docker died")
+    store.mark_aborted("S1-B1-G1", "docker died")
+    assert store.mark_aborted("S1-B1-G1", "docker died") is GameStatus.NEEDS_ADMIN
+    t.rerun("S1-B1-G1")
+    assert status_of(store, "S1-B1-G1") is GameStatus.QUEUED
+
+
+def test_rerun_of_a_disqualified_teams_game_is_refused(tmp_path):
+    store, t = make(tmp_path, ["a", "b", "c", "d"])
+    t.advance()
+    t.disqualify("a", "x")
+    with pytest.raises(TournamentError, match="disqualified"):
+        t.rerun("S1-B1-G1", force=True)

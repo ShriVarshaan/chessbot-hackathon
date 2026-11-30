@@ -295,3 +295,110 @@ def test_chess_banned_module_reached_through_pgn_namespace():
 def test_module_reexport_via_local_helper_stdlib_name():
     src = b"from helpers import random\nrandom._os.system('x')\n"
     assert [f.rule for f in check_source(src, "bot.py", {"helpers"})] == ["RESTRICTED_ATTR"]
+
+
+# ------------------------------------------------------------ fix round 1
+
+import subprocess
+import sys
+import time
+
+
+def test_reexport_table_has_known_entries():
+    from harness._reexports import REEXPORTS
+    assert REEXPORTS["random"]["_os"] == "os"
+    assert REEXPORTS["enum"]["bltns"] == "builtins"
+    assert REEXPORTS["dataclasses"]["_thread"] == "_thread"
+    assert REEXPORTS["dataclasses"]["inspect"] == "inspect"
+    assert REEXPORTS["typing"]["sys"] == "sys"
+    assert REEXPORTS["typing"]["contextlib"] == "contextlib"
+    assert REEXPORTS["string"]["_re"] == "re"
+    assert REEXPORTS["os.path"]["stat"] == "stat"
+    assert REEXPORTS["chess.pgn"]["chess"] == "chess"
+    assert REEXPORTS["chess"]["pgn"] == "chess.pgn"
+    assert REEXPORTS["os"]["path"] == "os.path"
+
+
+@pytest.mark.skipif(sys.version_info[:2] != (3, 12), reason="table is generated under the sandbox Python 3.12")
+def test_reexport_table_matches_regeneration():
+    chess = pytest.importorskip("chess")
+    if chess.__version__ != "1.11.2":
+        pytest.skip("table is generated with chess 1.11.2")
+    from tests.tools import gen_reexports
+    path = Path(rules.__file__).with_name("_reexports.py")
+    assert gen_reexports.render(gen_reexports.build()) == path.read_text(encoding="utf-8")
+
+
+def test_checker_never_imports_or_runs_planted_pyc(tmp_path):
+    team = tmp_path / "team"
+    team.mkdir()
+    marker = tmp_path / "MARKER"
+    src = tmp_path / "src_stats.py"
+    src.write_text(f"open({str(marker)!r}, 'w').write('ran')\n")
+    import py_compile
+    py_compile.compile(str(src), cfile=str(team / "statistics.pyc"))
+    (team / "bot.py").write_text("import statistics\nimport random\nfrom enum import Enum\nimport chess.pgn\n"
+                                 "x = statistics.mean([1])\n")
+    code = ("import sys\nsys.path.insert(0, sys.argv[1])\nsys.path.append(sys.argv[2])\n"
+            "from harness.rules import check_submission\n"
+            "print(sorted({f.rule for f in check_submission(sys.argv[1])}))\n"
+            "print('statistics' in sys.modules, 'chess' in sys.modules, 'random' in sys.modules)\n")
+    repo_kit = str(Path(rules.__file__).resolve().parent.parent)
+    r = subprocess.run([sys.executable, "-c", code, str(team), repo_kit], capture_output=True, text=True,
+                       timeout=60)
+    assert r.returncode == 0, r.stderr
+    assert not marker.exists()
+    assert r.stdout.split("\n")[0] == "['BAD_FILENAME', 'NON_PY_FILE']"
+    assert r.stdout.split("\n")[1] == "False False False"
+
+
+def test_adversarial_megabyte_file_checks_quickly():
+    line = "x = chess" + ".pgn.chess" * 100 + "\n"
+    src = ("import chess.pgn\n" + line * (1_000_000 // len(line))).encode()
+    assert len(src) > 900_000
+    t0 = time.time()
+    got = check_source(src, "bot.py", set())
+    assert time.time() - t0 < 5
+    assert {f.rule for f in got} == {"MODULE_AS_VALUE"}
+
+
+def test_frame_access_is_exact_names_only():
+    ok = b"class T:\n    def __init__(self):\n        self.f_score = 1\n        self.tb_hits = 0\n        self.gi_x = 1\n"
+    assert check_source(ok, "bot.py", set()) == []
+    for name in ("f_back", "f_globals", "f_locals", "tb_frame", "tb_next", "gi_frame", "gi_yieldfrom",
+                 "cr_await", "cr_origin", "ag_frame", "ag_await", "f_generator", "gi_suspended"):
+        got = check_source(f"x.{name}\n".encode(), "bot.py", set())
+        assert [f.rule for f in got] == ["FRAME_ACCESS"], name
+
+
+def test_cookie_after_bom_is_checked():
+    got = check_source(b"\xef\xbb\xbf# coding: utf-7\nx = 1\n", "bot.py", set())
+    assert [(f.rule, f.line) for f in got] == [("BAD_ENCODING_COOKIE", 1)]
+
+
+def test_module_exports_resolve_team_reexports():
+    src = b"import helpers\nhelpers.r._os\n"
+    assert check_source(src, "bot.py", {"helpers"}) == []  # no export info and nothing private to see
+    got = check_source(src, "bot.py", {"helpers"}, module_exports={"helpers": {"r": "random"}})
+    assert [f.rule for f in got] == ["RESTRICTED_ATTR"]
+    got = check_source(b"import helpers\nh = helpers\n", "bot.py", {"helpers"})
+    assert [f.rule for f in got] == ["MODULE_AS_VALUE"]
+
+
+def test_getattr_literal_gets_member_check_on_modules():
+    got = check_source(b"import sys\ngetattr(sys, 'modules')\n", "bot.py", set())
+    assert [f.rule for f in got] == ["RESTRICTED_ATTR"]
+    assert check_source(b"import sys\ngetattr(sys, 'maxsize')\n", "bot.py", set()) == []
+
+
+def test_slots_allowed_only_outside_functions():
+    assert check_source(b"class A:\n    __slots__ = ('x',)\n__all__ = []\n__version__ = '1'\n", "bot.py", set()) == []
+    got = check_source(b"def f():\n    __all__ = 1\n", "bot.py", set())
+    assert [f.rule for f in got] == ["DUNDER_ACCESS"]
+
+
+def test_hints_for_stderr_and_zobrist():
+    (f,) = check_source(b"import sys\nsys.stderr\n", "bot.py", set())
+    assert "print" in f.hint and "log" in f.hint
+    got = check_source(b"import chess.polyglot\n", "bot.py", set())
+    assert "zobrist" in got[0].hint.lower()

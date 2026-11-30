@@ -39,6 +39,7 @@ LOG_KEEP = 65536
 MSG_MAX = 2000
 QUIT_GRACE = 1.0       # SIGTERM -> SIGKILL
 EXIT_GRACE = 0.2       # after child EOF: wait this long for a natural exit code
+PR_SET_PDEATHSIG = 1
 PR_SET_DUMPABLE = 4
 F_SETPIPE_SZ = getattr(fcntl, "F_SETPIPE_SZ", 1031)
 INVALID = "invalid output: "
@@ -55,6 +56,29 @@ def _write_all(fd: int, data: bytes) -> None:
     view = memoryview(data)
     while view:
         view = view[os.write(fd, view):]
+
+
+def _child_preexec(parent_pid: int):
+    """Runs in the forked child before exec: die with the supervisor (PR_SET_PDEATHSIG).
+
+    The referee hard-kills the supervisor on a timeout or invalid output; without this the
+    child (alone in its own session, usually SIGSTOPped) would outlive it. No-op if prctl is
+    unavailable; in a container the teardown kills it anyway.
+    """
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL(None, use_errno=True)
+    except Exception:  # noqa: BLE001
+        libc = None
+
+    def preexec() -> None:
+        if libc is not None:
+            libc.prctl(PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0)
+        if os.getppid() != parent_pid:   # the supervisor died before prctl took effect
+            os._exit(1)
+
+    return preexec
 
 
 def set_nondumpable() -> None:
@@ -210,7 +234,8 @@ class Supervisor:
                    "--proto-fds", f"{c_in_r},{c_out_w}"]
             self.proc = subprocess.Popen(
                 cmd, stdin=subprocess.DEVNULL, stdout=log_w, stderr=log_w,
-                pass_fds=(c_in_r, c_out_w), close_fds=True, start_new_session=True)
+                pass_fds=(c_in_r, c_out_w), close_fds=True, start_new_session=True,
+                preexec_fn=_child_preexec(os.getpid()))
         except BaseException:
             for fd in mine:
                 os.close(fd)

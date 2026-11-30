@@ -256,6 +256,17 @@ def test_quit_kills_a_child_that_ignores_sigterm():
     assert state(child) is None
 
 
+def test_hard_kill_of_supervisor_takes_the_stopped_child_with_it():
+    # The referee SIGKILLs the supervisor on timeouts and invalid output; the child lives in
+    # its own session, so only PR_SET_PDEATHSIG stops it from lingering, stopped, forever.
+    t = sup("greedy")
+    child = handshake(t)
+    assert wait_for(lambda: state(child) == "T")
+    t.kill()
+    t.close()
+    assert wait_for(lambda: state(child) is None, timeout=3.0)
+
+
 def test_referee_garbage_makes_supervisor_exit_2():
     t = sup("greedy")
     t.start()

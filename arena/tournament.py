@@ -241,7 +241,10 @@ class Tournament:
             pairings, bye = swiss.pair_round(r, ranking, scores, played, had_bye,
                                              dict(game1_whites), self._bye_points)
         except swiss.PairingError as e:
-            raise TournamentError(str(e)) from e
+            raise TournamentError(
+                f"Swiss round {r} cannot be paired without a rematch "
+                f"({len(ranking)} active teams). Lower swiss_rounds in arena.toml "
+                f"or re-admit a team.") from e
         self.store.save_round(Stage.SWISS, r, {
             "pairings": [[p.first_white, p.first_black] for p in pairings],
             "bye": bye.team_id if bye else None})
@@ -360,18 +363,31 @@ class Tournament:
 
     # ------------------------------------------------------------ rerun
     def rerun(self, game_id: str, force: bool = False) -> None:
+        """Void the game's result (if it has one) and queue it to be played again.
+
+        Allowed from done, needs_admin, or void (void resumes a rerun that was interrupted
+        between voiding and requeueing). Never allowed for a game of a disqualified team,
+        which also protects the games `dq --void` annulled.
+
+        Refused while later work depends on the game: a later Swiss round is paired, the
+        knockout has started (for a Swiss game), a later knockout stage has games, or the
+        match's Armageddon exists. `force=True` overrides the refusal and KEEPS the later
+        pairings exactly as they are, even if the rerun flips the earlier winner: later
+        knockout matches are not re-seeded and keep the teams they were created with.
+        """
         with self._lock:
             games = {s.game_id: (s, st) for s, st in self.store.games()}
             if game_id not in games:
                 raise TournamentError(f"unknown game {game_id}")
             spec, st = games[game_id]
-            if st not in (GameStatus.DONE, GameStatus.NEEDS_ADMIN):
-                raise TournamentError(
-                    f"cannot rerun {game_id}: status is {st.value}, only done or needs_admin")
             dq = self._dq() & {spec.white, spec.black}
             if dq:
                 raise TournamentError(
                     f"cannot rerun {game_id}: {sorted(dq)[0]} is disqualified")
+            if st not in (GameStatus.DONE, GameStatus.NEEDS_ADMIN, GameStatus.VOID):
+                raise TournamentError(
+                    f"cannot rerun {game_id}: status is {st.value}, "
+                    f"only done, needs_admin or void")
             if not force:
                 later = self._later_work(spec, games)
                 if later:

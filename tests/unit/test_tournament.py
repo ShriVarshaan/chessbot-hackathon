@@ -892,3 +892,38 @@ def test_tournament_forfeit_result_looks_up_the_colours(tmp_path):
         t.forfeit_result("S1-B1-G2", "zz")
     with pytest.raises(TournamentError):
         t.forfeit_result("nope", "a")
+
+
+def test_rerun_resumes_after_a_crash_between_void_and_requeue(tmp_path):
+    store, t = make(tmp_path, ["a", "b", "c", "d"], swiss_rounds=2)
+    t.advance()
+    play_all(store, t, team_wins({"a"}))                 # a beats c twice; b-d draw twice
+    store.void_game("S1-B1-G1", "rerun")                 # the runner died right here
+    assert status_of(store, "S1-B1-G1") is GameStatus.VOID
+    t2 = Tournament(Store(tmp_path / "db"), make_cfg(2))
+    t2.rerun("S1-B1-G1")
+    assert status_of(store, "S1-B1-G1") is GameStatus.QUEUED
+    finish(store, t2, queued(store)[0], DRAW)            # a drew G1 and still won G2
+    assert [(r.team_id, r.score) for r in t2.standings()] == [
+        ("a", 1.5), ("b", 1.0), ("d", 1.0), ("c", 0.5)]
+
+
+def test_rerun_of_a_void_game_of_a_disqualified_team_is_still_refused(tmp_path):
+    store, t = make(tmp_path, ["a", "b", "c", "d"], swiss_rounds=2)
+    t.advance()
+    play_all(store, t, lambda s: DRAW)
+    t.disqualify("a", "x", void=True)
+    assert status_of(store, "S1-B1-G1") is GameStatus.VOID
+    with pytest.raises(TournamentError, match="disqualified"):
+        t.rerun("S1-B1-G1", force=True)
+
+
+def test_unpairable_round_gives_an_actionable_error(tmp_path):
+    store, t = make(tmp_path, ["a", "b"], swiss_rounds=2)
+    t.advance()
+    play_all(store, t, lambda s: DRAW)
+    with pytest.raises(TournamentError) as e:
+        t.advance()                                      # a and b already met
+    msg = str(e.value)
+    assert "Swiss round 2" in msg and "2 active teams" in msg
+    assert "swiss_rounds" in msg and "arena.toml" in msg

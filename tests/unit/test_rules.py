@@ -502,3 +502,14 @@ def test_none_assignment_only_ignored_next_to_an_import_in_same_scope():
     assert check_source(ok, "bot.py", set()) == []
     got = check_source(b"import enum as e\ne = None\n", "bot.py", set())
     assert got == []
+
+
+def test_module_attr_write_reports_line_and_hint():
+    got = check_source(b"import os.path\nx = 1\nos.path.normpath = len\n", "bot.py", set())
+    assert [(f.rule, f.line) for f in got] == [("MODULE_ATTR_WRITE", 3)]
+    assert "own variables or classes" in got[0].hint
+
+
+def test_module_attr_write_allowed_on_team_modules_and_own_objects():
+    src = b"import helpers\nhelpers.CACHE = {}\ndel helpers.CACHE\nclass E:\n    pass\nE.depth = 3\n"
+    assert check_source(src, "bot.py", {"helpers"}) == []

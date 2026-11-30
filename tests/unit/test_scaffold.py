@@ -31,7 +31,7 @@ def test_arena_toml_defaults():
     assert cfg["time"]["base"] == 30.0
     assert cfg["time"]["increment"] == 0.5
     assert cfg["time"]["ply_cap"] == 150
-    assert cfg["sandbox"]["pids_limit"] == 3
+    assert cfg["sandbox"]["pids_limit"] == 2
 
 
 def test_gitignore_covers_runtime_artifacts():

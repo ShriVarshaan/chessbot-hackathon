@@ -470,3 +470,32 @@ def test_literal_and_annotated_annotation_shapes():
     assert check_source(ok, "bot.py", set()) == []
     assert [f.rule for f in check_source(b"x: 3\n", "bot.py", set())] == ["BAD_ANNOTATION"]
     assert [f.rule for f in check_source(b"x: dict['not an expr', int]\n", "bot.py", set())] == ["BAD_ANNOTATION"]
+
+
+# ------------------------------------------------------------ fix round 3
+
+def test_class_body_reads_module_binding_before_assignment():
+    src = b"import enum as e\nclass K:\n    v = e.bltns\n    e = 0\n"
+    assert [f.rule for f in check_source(src, "bot.py", set())] == ["IMPORT_NOT_ALLOWED"]
+    src = b"import enum as e\nclass K:\n    e = 0\n    def m(self):\n        return e\n"
+    assert [f.rule for f in check_source(src, "bot.py", set())] == ["MODULE_AS_VALUE"]
+
+
+def test_team_star_export_includes_underscore_and_all_names():
+    exports = {"helpers": {"_e": "enum", "pub": "random"}}
+    src = b"from helpers import *\n_e.bltns\n"
+    got = check_source(src, "bot.py", {"helpers"}, module_exports=exports)
+    assert [f.rule for f in got] == ["IMPORT_NOT_ALLOWED"]
+
+
+def test_star_import_from_functools_is_restricted():
+    got = check_source(b"from functools import *\n", "bot.py", set())
+    assert [f.rule for f in got] == ["RESTRICTED_ATTR"]
+
+
+def test_none_assignment_only_ignored_next_to_an_import_in_same_scope():
+    assert check_source(b"import enum as e\ndef f():\n    e = None\n    return e\n", "bot.py", set()) == []
+    ok = b"try:\n    import chess.pgn\nexcept ImportError:\n    chess = None\n"
+    assert check_source(ok, "bot.py", set()) == []
+    got = check_source(b"import enum as e\ne = None\n", "bot.py", set())
+    assert got == []

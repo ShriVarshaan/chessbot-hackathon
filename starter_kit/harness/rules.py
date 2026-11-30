@@ -50,7 +50,7 @@ EVAL_NAMES = frozenset({"_evaluate", "_eval_type", "_eval", "evaluate_forward_re
 STRING_BAD = frozenset({"Formatter"})
 # Module names that must never be reachable as an attribute of something unknown.
 RESTRICTED_MODNAMES = frozenset({"os", "sys", "typing", "operator"})
-STAR_RESTRICTED = frozenset({"sys", "typing", "operator", "string", "chess", "chess.pgn"})
+STAR_RESTRICTED = frozenset({"sys", "typing", "operator", "string", "chess", "chess.pgn", "functools"})
 
 BANNED_BUILTINS = frozenset({"__import__", "exec", "eval", "compile", "globals", "locals", "vars",
                              "breakpoint", "input", "memoryview", "open", "help"})
@@ -185,7 +185,7 @@ def _member_problem(mod: str, attr: str, local_modules: set[str], extra: tuple[s
 # --------------------------------------------------------------------------- AST visitor
 
 class _Scope:
-    __slots__ = ("kind", "parent", "bound", "lines", "globals", "nonlocals")
+    __slots__ = ("kind", "parent", "bound", "lines", "globals", "nonlocals", "nones")
 
     def __init__(self, kind: str, parent: Optional["_Scope"]):
         self.kind = kind                                   # module | function | class | comp
@@ -194,6 +194,7 @@ class _Scope:
         self.lines: dict[str, list[int]] = {}
         self.globals: set[str] = set()
         self.nonlocals: set[str] = set()
+        self.nones: list[tuple[str, int]] = []             # `name = None` assignments
 
 
 def _abs_name(relpath: str, mod: str, level: int) -> str:
@@ -230,6 +231,7 @@ class _Checker(ast.NodeVisitor):
         self.name_scope: dict[int, _Scope] = {}
         self.parsed: dict[int, ast.AST] = {}   # string annotations parsed during the scan
         self._scan(tree, self.root)
+        self._settle_nones()
         self._ambiguity()
 
     # -- reporting
@@ -249,21 +251,31 @@ class _Checker(ast.NodeVisitor):
         return _abs_name(self.path, mod, level)
 
     # -- scope analysis (static, never executes anything)
-    def _bind(self, scope: _Scope, name: str, mod: Optional[str], line: int) -> None:
-        target = scope
+    def _target(self, scope: _Scope, name: str) -> _Scope:
         if name in scope.globals:
-            target = self.root
-        elif name in scope.nonlocals:
+            return self.root
+        if name in scope.nonlocals:
             p = scope.parent
             while p is not None and p.kind != "function":
                 p = p.parent
-            target = p or scope
+            return p or scope
+        return scope
+
+    def _bind(self, scope: _Scope, name: str, mod: Optional[str], line: int) -> None:
+        target = self._target(scope, name)
         target.bound.setdefault(name, []).append(mod)
         target.lines.setdefault(name, []).append(line)
 
     def _lookup_scopes(self, scope: _Scope, name: str) -> list[Optional[str]]:
         cur: Optional[_Scope] = scope
         first = True
+        if scope.kind == "class" and name in scope.bound:
+            # a class body reads the enclosing binding until the name is assigned (LOAD_NAME falls
+            # back to globals), so the enclosing candidates count too
+            outer = scope.parent
+            while outer is not None and outer.kind == "class":
+                outer = outer.parent
+            return scope.bound[name] + (self._lookup_scopes(outer, name) if outer is not None else [])
         while cur is not None:
             if cur.kind == "class" and not first:
                 cur = cur.parent
@@ -400,9 +412,8 @@ class _Checker(ast.NodeVisitor):
             for a in node.names:
                 if a.name == "*":
                     if local:
-                        for n, m in self.exports.get(mod, {}).items():
-                            if not n.startswith("_"):
-                                self._bind(scope, n, m, node.lineno)
+                        for n, m in self.exports.get(mod, {}).items():   # every name, `_x` and __all__ too
+                            self._bind(scope, n, m, node.lineno)
                     continue
                 bound = a.asname or a.name
                 if not local and mod == "operator" and a.name in ATTRGETTERS:
@@ -417,6 +428,7 @@ class _Checker(ast.NodeVisitor):
             # `chess = None` (the try/except ImportError idiom) does not rebind to something else
             for t in node.targets:
                 self.name_scope[id(t)] = scope
+                scope.nones.append((t.id, node.lineno))
             self._scan(node.value, scope)
         elif isinstance(node, ast.ExceptHandler):
             if node.name:
@@ -440,6 +452,14 @@ class _Checker(ast.NodeVisitor):
         else:
             for c in ast.iter_child_nodes(node):
                 self._scan(c, scope)
+
+    def _settle_nones(self) -> None:
+        """`name = None` is not a rebinding only when the same scope also imports that name."""
+        for sc in [self.root] + list(self.scope_of.values()):
+            for name, line in sc.nones:
+                t = self._target(sc, name)
+                if not any(t.bound.get(name, [])):
+                    self._bind(sc, name, None, line)
 
     def _ambiguity(self) -> None:
         scopes = [self.root] + list(self.scope_of.values())

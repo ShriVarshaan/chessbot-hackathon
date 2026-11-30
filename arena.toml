@@ -26,7 +26,7 @@ submissions_dir = "submissions"
 [sandbox]
 image = "arena-bot:1"
 memory = "512m"
-pids_limit = 3
+pids_limit = 2
 tmpfs_size = "16m"
 log_cap_bytes = 65536
 

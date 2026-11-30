@@ -15,7 +15,7 @@ def get_move(board: chess.Board, time_left: float, increment: float) -> chess.Mo
 referee (arena worker / play.py)
    │  stdin/stdout of the container (or subprocess), JSON Lines
    ▼
-supervisor.py   (trusted, Linux only, PID 2 under tini; non-dumpable)
+supervisor.py   (trusted, Linux only, PID 1 in the container with no init; non-dumpable; started with --require-nondumpable)
    │  private pipe pair (fd passed to child), JSON Lines, same message shapes
    │  + one log pipe = the child's fd 1 and fd 2 (drained, first 64 KB kept)
    ▼
@@ -54,7 +54,7 @@ EOF on the container stdout, or the process exiting, means **CRASH**. If no `rea
 - Startup order: start both containers concurrently. Then `hello` to White and wait for `ready`, then `hello` to Black and wait for `ready`, then the paced pings. The game clock starts at the first `go`.
 
 ### Implementation constraints (from T00c)
-- **Supervisor (R4):** single-threaded; multiplexes its pipes with `select`/`poll`; spawns the bot child exactly once; creates no other threads or processes. Under `--pids-limit=3` (tini + supervisor + child), anything transient makes a later spawn fail.
+- **Supervisor (R4):** single-threaded; multiplexes its pipes with `select`/`poll`; spawns the bot child exactly once; creates no other threads or processes. Under `--pids-limit=2` (supervisor as PID 1 + child; no `--init`, see T01 ruling), anything transient makes a later spawn fail.
 - **Referee side (R5):** one stdout reader thread plus one stderr drain thread per container. Containers run with `--log-driver=none`.
 
 ## 5. Display events (SSE, `GET /events`)

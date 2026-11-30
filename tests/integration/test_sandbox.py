@@ -339,6 +339,24 @@ def test_quit_then_close_reports_clean_exit(image, snap):
 
 
 @needs_docker
+def test_pid1_supervisor_exits_cleanly_on_sigterm_and_reaps_its_child(image, snap):
+    """`docker stop` sends SIGTERM to PID 1: the supervisor stops and reaps the bot child and
+    exits 0 well before Docker's SIGKILL fallback (which would show as 137)."""
+    t = make_tr(snap, "legal", "sigterm-stop", "w")
+    handshake(t)
+    t.send({"t": "go", "id": 1, "fen": chess.STARTING_FEN, "moves": [], "time_left": 30.0,
+            "inc": 0.0})
+    assert t.recv(20).msg["t"] == "move"               # the child exists and is SIGSTOPped
+    t0 = time.perf_counter()
+    stopped = dk("stop", "-t", "10", t.name)
+    assert stopped.returncode == 0, stopped.stderr
+    assert time.perf_counter() - t0 < 5.0
+    info = t.close()
+    assert info.exit_code == 0, info
+    assert_gone(t)
+
+
+@needs_docker
 def test_available_cpus_matches_the_engine(image):
     out = dk("run", "--rm", "--label", "arena.managed=1", "--label", f"arena.run={RUN}",
              "--network=none", "--entrypoint", "python", IMAGE, "-c",
@@ -726,6 +744,68 @@ def test_missing_docker_cli_or_snapshot_aborts_the_game(image, snap, tmp_path):
     assert not (tmp_path / "missing").exists()        # -v must not have created it
     assert_gone(b)
     assert not exists(w.name)
+
+
+@needs_docker
+def test_snapshot_the_bot_user_cannot_read_aborts_instead_of_scoring(image, snap, tmp_path):
+    """Forgetting `chmod -R a+rX` is the caller's fault, not a bot startup failure."""
+    private = tmp_path / "private"
+    shutil.copytree(BOTS / "legal", private)
+    os.chmod(private / "bot.py", 0o600)
+    w = DockerTransport(str(private), 1, RUN, "unreadable", "white", IMAGE)
+    b = make_tr(snap, "legal", "unreadable", "black")
+    out = play_game(w, b, GameConfig(**FAST))
+    assert out.termination == G.ABORTED and "readable" in out.detail, out.detail
+    assert_gone(b)
+    assert not exists(w.name)
+
+
+@needs_docker
+def test_stale_container_with_our_name_aborts_and_is_left_alone(image, snap):
+    """A leftover (already started) arena container holding our name makes `docker run` fail
+    (name conflict). The stale one must not be mistaken for ours: abort, don't score, and don't
+    remove a container this transport didn't create (sweep() owns that)."""
+    name = container_name(RUN, "stale", "white")
+    made = dk("run", "-d", "--name", name, "--label", "arena.managed=1", "--label",
+              f"arena.run={RUN}", "--network=none", "--entrypoint", "python", IMAGE, "-c", "pass")
+    assert made.returncode == 0, made.stderr
+    try:
+        assert wait_stopped(name)
+        w = make_tr(snap, "legal", "stale", "white")
+        b = make_tr(snap, "legal", "stale", "black")
+        out = play_game(w, b, GameConfig(**FAST))
+        assert out.termination == G.ABORTED and "already in use" in out.detail, out.detail
+        assert w.removed and exists(name)              # ours is gone; the stranger survives
+        assert_gone(b)
+    finally:
+        dk("rm", "-f", name)
+
+
+class _Exit3Transport(DockerTransport):
+    """The real image and flags, but PID 1 exits 3 at once, as the supervisor does when
+    --require-nondumpable hardening fails (before any bot code exists)."""
+
+    def docker_run_args(self) -> list[str]:
+        args = super().docker_run_args()
+        i = args.index(self.image)
+        return args[:i] + ["--entrypoint", "python", self.image, "-c", "raise SystemExit(3)"]
+
+
+@needs_docker
+def test_supervisor_hardening_failure_aborts_instead_of_scoring(image, snap):
+    w = _Exit3Transport(snap("legal"), 1, RUN, "exit3", "white", IMAGE)
+    b = make_tr(snap, "legal", "exit3", "black")
+    out = play_game(w, b, GameConfig(**FAST))
+    assert out.termination == G.ABORTED and "exit 3" in out.detail, out.detail
+    assert_gone(w, b)
+
+
+@needs_docker
+def test_sigterm_to_pid1_during_import_is_a_loss_not_an_abort(image, snap):
+    """The supervisor dies before its first line, but with exit 0: the bot did that."""
+    out, w, b = play(snap, "sigterm_import", "legal", "sigterm-imp", raw=("white",))
+    assert out.termination in (G.CRASH, G.STARTUP_FAILURE) and out.result == "0-1", out.detail
+    assert_gone(w, b)
 
 
 # --- 14. cleanup --------------------------------------------------------------------------

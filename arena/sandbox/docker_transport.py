@@ -32,6 +32,7 @@ from harness.transport import ExitInfo, InfraError, Received, SubprocessTranspor
 BOT_UID = "10001:10001"
 DOCKER_TIMEOUT = 30.0      # seconds for one docker CLI call (inspect, rm, ps)
 REMOVE_TRIES = 3
+SUPERVISOR_HARDENING_EXIT = 3   # supervisor.py --require-nondumpable failure
 _NAME_BAD = re.compile(r"[^A-Za-z0-9_.-]+")
 _COLORS = {"white": "w", "w": "w", "black": "b", "b": "b"}
 _NEVER_STARTED = "0001-01-01T00:00:00Z"
@@ -53,6 +54,23 @@ def _label_value(what: str, value: str) -> str:
     if not value or len(value) > 200 or any(not ch.isprintable() for ch in value):
         raise ValueError(f"{what} must be 1-200 printable characters, got {value!r}")
     return value
+
+
+def _not_world_readable(root: str) -> str | None:
+    """First path under `root` that uid 10001 couldn't read (POSIX modes), else None.
+
+    Docker Desktop on Windows doesn't map host modes, so nothing is checked there.
+    """
+    if sys.platform == "win32":
+        return None
+    for dirpath, dirnames, filenames in os.walk(root):
+        if os.stat(dirpath).st_mode & 0o005 != 0o005:
+            return dirpath
+        for name in filenames:
+            path = os.path.join(dirpath, name)
+            if os.stat(path).st_mode & 0o004 == 0:
+                return path
+    return None
 
 
 def _session_kwargs() -> dict:
@@ -123,6 +141,7 @@ class DockerTransport(SubprocessTransport):
         self.nonce = uuid.uuid4().hex
         self.removed = False          # True once close()/sweep confirmed our container is gone
         self._started = False         # our container is known to have started
+        self._spoke = False           # the supervisor has produced stdout
         self._killer: subprocess.Popen | None = None
         super().__init__(self.docker_run_args())
 
@@ -154,16 +173,24 @@ class DockerTransport(SubprocessTransport):
         if not os.path.isdir(self.snapshot_dir):
             # Never let `-v` create an empty root-owned dir: that would be a bot "startup failure".
             raise InfraError(f"snapshot dir missing: {self.snapshot_dir}")
+        unreadable = _not_world_readable(self.snapshot_dir)
+        if unreadable:
+            raise InfraError(f"snapshot not world-readable (chmod -R a+rX): {unreadable}")
         super().start()   # own session/process group; InfraError if the CLI can't be spawned
 
     def recv(self, timeout: float) -> Received:
         r = super().recv(timeout)
-        if self._started:
+        if self._spoke:
             return r
         if r.error not in ("eof", "timeout"):
-            self._started = True      # any stdout byte comes from the supervisor
+            self._spoke = self._started = True   # any stdout byte comes from the supervisor
             return r
         if self._container_started():
+            if r.error == "eof" and self._exit_code_after_eof() == SUPERVISOR_HARDENING_EXIT:
+                # The supervisor refused to run (--require-nondumpable) before any bot code
+                # existed; the bot can't make PID 1 exit 3 (SIGTERM gives 0).
+                raise InfraError(f"container {self.name}: supervisor hardening failed (exit 3): "
+                                 f"{self.stderr_text().strip()[-300:]}")
             return r
         if r.error == "eof":
             self._wait_client(1.0)    # let the stderr drain collect docker's message
@@ -204,6 +231,7 @@ class DockerTransport(SubprocessTransport):
                     self._killer.wait(timeout=DOCKER_TIMEOUT)
                 except subprocess.SubprocessError:
                     self._killer.kill()
+                    self._killer.wait()
         if state is not None:
             self._exit = ExitInfo(state[0], state[1], client.stderr_tail)
         else:
@@ -258,6 +286,12 @@ class DockerTransport(SubprocessTransport):
                 time.sleep(0.2)            # docker didn't answer; try again
             exists = self._ours_exists()
         self.removed = exists is False
+
+    def _exit_code_after_eof(self) -> int | None:
+        """The container's exit code once the CLI has exited (None if unknown/still running)."""
+        self._wait_client(2.0)
+        state = self._inspect_exit()
+        return state[0] if state else None
 
     def _wait_client(self, timeout: float) -> None:
         try:

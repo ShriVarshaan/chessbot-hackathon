@@ -402,3 +402,71 @@ def test_hints_for_stderr_and_zobrist():
     assert "print" in f.hint and "log" in f.hint
     got = check_source(b"import chess.polyglot\n", "bot.py", set())
     assert "zobrist" in got[0].hint.lower()
+
+
+# ------------------------------------------------------------ fix round 2
+
+def test_ten_module_reexport_chain_is_followed_to_a_fixed_point(tmp_path):
+    _write(tmp_path, "bot.py", "from m0 import r\nr.bltns\n")
+    for i in range(11):
+        _write(tmp_path, f"m{i}.py", f"from m{i + 1} import r\n")
+    _write(tmp_path, "m11.py", "import enum as r\n")
+    assert {f.rule for f in check_submission(tmp_path)} == {"IMPORT_NOT_ALLOWED"}
+
+
+def test_extra_allowed_module_is_tracked_with_empty_members():
+    kw = dict(extra_allowed=["numpy"])
+    got = check_source(b"import numpy as np\nx = np\n", "bot.py", set(), **kw)
+    assert [f.rule for f in got] == ["MODULE_AS_VALUE"]
+    got = check_source(b"import numpy as np\nnp._core\n", "bot.py", set(), **kw)
+    assert [f.rule for f in got] == ["RESTRICTED_ATTR"]
+    assert check_source(b"import numpy as np\nnp.array([1])\n", "bot.py", set(), **kw) == []
+
+
+def test_function_local_names_shadow_module_aliases():
+    ok = (b"import time\nimport random\nimport copy\n\n"
+          b"def f(board, time):\n    return time / 30\n"
+          b"def g(random=0.5):\n    return random\n"
+          b"def h(board):\n    copy = board.copy()\n    return copy\n")
+    assert check_source(ok, "bot.py", set()) == []
+
+
+def test_ambiguous_module_name_same_scope():
+    got = check_source(b"import copy\nboard = 1\ncopy = board.copy()\n", "bot.py", set())
+    assert [(f.rule, f.line) for f in got] == [("AMBIGUOUS_MODULE_NAME", 3)]
+    got = check_source(b"import math as d\nimport enum as d\nd.bltns\n", "bot.py", set())
+    assert {f.rule for f in got} == {"AMBIGUOUS_MODULE_NAME", "IMPORT_NOT_ALLOWED"}
+    # the common idiom stays fine
+    assert check_source(b"try:\n    import chess.pgn\nexcept ImportError:\n    chess = None\n", "bot.py", set()) == []
+
+
+def test_different_scopes_do_not_collide_but_each_is_checked():
+    src = b"def f():\n    import enum as e\n    return e.bltns\ndef g():\n    import math as e\n    return e.pi\n"
+    got = check_source(src, "bot.py", set())
+    assert [(f.rule, f.line) for f in got] == [("IMPORT_NOT_ALLOWED", 3)]
+
+
+def test_getattr_literal_yielding_module_is_module_as_value():
+    got = check_source(b"import statistics\nr = getattr(statistics, 'random')\n", "bot.py", set())
+    assert [f.rule for f in got] == ["MODULE_AS_VALUE"]
+    got = check_source(b"import statistics\ngetattr(statistics, 'random')._os\n", "bot.py", set())
+    assert [f.rule for f in got] == ["RESTRICTED_ATTR"]
+
+
+def test_import_in_class_body():
+    got = check_source(b"class K:\n    import random\n", "bot.py", set())
+    assert [(f.rule, f.line) for f in got] == [("IMPORT_IN_CLASS", 2)]
+    assert "top of the file" in got[0].hint
+
+
+def test_singledispatch_hint_and_names():
+    got = check_source(b"import functools\nfunctools.singledispatchmethod\n", "bot.py", set())
+    assert [f.rule for f in got] == ["RESTRICTED_ATTR"]
+    assert "isinstance" in got[0].hint
+
+
+def test_literal_and_annotated_annotation_shapes():
+    ok = b"from typing import Literal, Annotated\nx: Literal['not an expr', 2]\ny: Annotated[int, 'free text']\nz: dict[str, 3]\n"
+    assert check_source(ok, "bot.py", set()) == []
+    assert [f.rule for f in check_source(b"x: 3\n", "bot.py", set())] == ["BAD_ANNOTATION"]
+    assert [f.rule for f in check_source(b"x: dict['not an expr', int]\n", "bot.py", set())] == ["BAD_ANNOTATION"]

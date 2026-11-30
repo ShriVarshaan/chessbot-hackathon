@@ -15,6 +15,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from time import perf_counter
@@ -165,21 +166,41 @@ class SubprocessTransport(Transport):
             proc.stdin.close()
         except (OSError, ValueError):
             pass
-        try:
-            proc.wait(timeout=CLOSE_WAIT)
-        except subprocess.TimeoutExpired:
-            self.kill()
+        if sys.platform == "win32":
+            try:
+                proc.wait(timeout=CLOSE_WAIT)
+            except subprocess.TimeoutExpired:
+                self.kill()
+                proc.wait()
+        else:
+            self._wait_exited_unreaped(CLOSE_WAIT)
+            if proc.returncode is None:
+                # The leader is still alive or a zombie, so pid == pgid is still ours: kill the
+                # whole group (stragglers included) BEFORE reaping, never after.
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
             proc.wait()
-        if sys.platform != "win32":
-            try:  # anything the bot left behind in its process group
-                os.killpg(proc.pid, signal.SIGKILL)
-            except OSError:
-                pass
         self._stop.set()
         for thread in self._threads:
             thread.join(timeout=1.0)
         self._exit = ExitInfo(proc.returncode, False, self.stderr_text())
         return self._exit
+
+    def _wait_exited_unreaped(self, timeout: float) -> None:
+        """POSIX: wait up to `timeout` for the leader to exit WITHOUT reaping it (WNOWAIT)."""
+        pid = self.proc.pid
+        end = perf_counter() + timeout
+        while True:
+            try:
+                if os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT):
+                    return
+            except ChildProcessError:
+                return
+            if perf_counter() >= end:
+                return
+            time.sleep(0.005)
 
     def stderr_text(self) -> str:
         return bytes(self._stderr).decode("utf-8", "replace")

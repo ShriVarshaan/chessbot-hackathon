@@ -328,3 +328,79 @@ def test_capped_sink_is_text_stream_like(tmp_path):
         assert sink.encoding.lower().replace("-", "") == "utf8"
         f.seek(0)
         assert f.read() == "héllo 3\n".encode()
+
+
+# --- fix round ---------------------------------------------------------------------------
+
+class _RecordingWriter:
+    """Wraps proc.stdin and records perf_counter() at the moment write() is called."""
+
+    def __init__(self, inner):
+        self.inner = inner
+        self.write_times: list[float] = []
+
+    def write(self, data):
+        self.write_times.append(time.perf_counter())
+        return self.inner.write(data)
+
+    def flush(self):
+        return self.inner.flush()
+
+    def close(self):
+        return self.inner.close()
+
+
+def test_send_stamps_t_send_before_the_write_r1():
+    t = py("import sys\nfor line in sys.stdin: sys.stdout.write(line); sys.stdout.flush()")
+    t.start()
+    rec = _RecordingWriter(t.proc.stdin)
+    t.proc.stdin = rec
+    t_send = t.send({"t": "ping", "id": 1})
+    assert len(rec.write_times) == 1
+    assert t_send <= rec.write_times[0]
+    t.recv(10)
+    t.close()
+
+
+def test_exception_text_with_surrogate_ansi_and_nul_is_sanitised():
+    out = play("nasty_exception", "random_mover")
+    assert out.termination == "exception"
+    out.detail.encode("utf-8")
+    assert "\x1b" not in out.detail and "\x00" not in out.detail
+    assert "pwned" in out.detail
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="process groups are POSIX")
+def test_close_killpgs_the_group_before_reaping_the_leader(monkeypatch):
+    import harness.transport as tr
+
+    t = py("import time; time.sleep(60)")
+    t.start()
+    pid = t.pid
+    seen = []
+    real = os.killpg
+
+    def spy(pgid, sig):
+        if pgid == pid:
+            seen.append(os.path.exists(f"/proc/{pid}"))   # leader still unreaped (zombie)?
+        return real(pgid, sig)
+
+    monkeypatch.setattr(tr.os, "killpg", spy)
+    t.close()
+    assert seen and all(seen), seen
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="process groups are POSIX")
+def test_close_kills_stragglers_left_in_the_group():
+    code = ("import subprocess, sys, time\n"
+            "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+            "print('{\"t\":\"pong\",\"id\":' + str(p.pid) + '}', flush=True)\n")
+    t = py(code)
+    t.start()
+    straggler = t.recv(10).msg["id"]
+    t.close()
+    deadline = time.monotonic() + 3
+    while os.path.exists(f"/proc/{straggler}") and time.monotonic() < deadline:
+        time.sleep(0.02)
+    stat = Path(f"/proc/{straggler}/stat")
+    assert not stat.exists() or stat.read_text().rsplit(")", 1)[1].split()[0] == "Z"

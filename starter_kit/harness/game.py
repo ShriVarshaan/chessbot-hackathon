@@ -5,7 +5,9 @@ are the values of `arena.models.Termination`.
 """
 from __future__ import annotations
 
+import re
 import statistics
+import unicodedata
 import threading
 import time
 from dataclasses import dataclass, field
@@ -97,8 +99,39 @@ class _End(Exception):
         self.result, self.termination, self.detail = result, termination, detail
 
 
+_ANSI_ESCAPE = re.compile(
+    r"\x1b(?:\[[0-?]*[ -/]*[@-~]"           # CSI ... final byte
+    r"|\][^\x07\x1b]*(?:\x07|\x1b\\)?"      # OSC ... BEL or ST
+    r"|[PX^_][^\x1b]*(?:\x1b\\)?"           # DCS / SOS / PM / APC ... ST
+    r"|[@-Z\\-_])")                         # two-byte escapes
+
+
+def clean_bot_text(text, limit: int = DETAIL_MAX) -> str:
+    """Make bot-supplied text safe to store, log and display.
+
+    Strips ANSI escape sequences, turns lone surrogates and every control or format character
+    except newline and tab into a backslash escape, and keeps at most `limit` characters
+    (the tail, which is where a traceback's message is).
+    """
+    text = _ANSI_ESCAPE.sub("", str(text))
+    text = text.encode("utf-8", "backslashreplace").decode("utf-8")
+    out = []
+    for ch in text:
+        if ch in "\n\t" or unicodedata.category(ch)[0] != "C":
+            out.append(ch)
+        elif ord(ch) <= 0xFF:
+            out.append(f"\\x{ord(ch):02x}")
+        else:
+            out.append(f"\\u{ord(ch):04x}")
+    text = "".join(out)
+    if len(text) > limit:
+        text = "..." + text[-(limit - 3):]
+    return text
+
+
 def _lose(color: str, termination: str, detail: str) -> _End:
-    return _End("0-1" if color == WHITE else "1-0", termination, f"{color}: {detail}")
+    return _End("0-1" if color == WHITE else "1-0", termination,
+                f"{color}: {clean_bot_text(detail)}")
 
 
 def format_clk(seconds: float) -> str:
@@ -110,7 +143,12 @@ def format_clk(seconds: float) -> str:
 
 
 def _clean_header(value) -> str:
-    return "".join(ch if ch.isprintable() else " " for ch in str(value))
+    """PGN tag value: printable only, then escape backslash and quote (PGN spec 8.1.1).
+
+    python-chess writes header values verbatim, so this is the only escaping that happens.
+    """
+    text = "".join(ch if ch.isprintable() else " " for ch in str(value))
+    return text.replace("\\", "\\\\").replace('"', '\\"')
 
 
 def play_game(white: Transport, black: Transport, cfg: GameConfig,
@@ -223,7 +261,7 @@ class _Game:
             color, termination, _ = failures[0]
             detail = "; ".join(f"{c}: {t}: {d}" for c, t, d in failures)
             end = _lose(color, termination, "")
-            raise _End(end.result, termination, detail[:2 * DETAIL_MAX])
+            raise _End(end.result, termination, clean_bot_text(detail, 2 * DETAIL_MAX))
 
     def _hello(self, color: str):
         tr = self.tr[color]
@@ -372,7 +410,7 @@ class _Game:
     # -- helpers ---------------------------------------------------------------------
     def _error_termination(self, msg: dict, startup: bool) -> tuple[str, str]:
         kind = msg["kind"]
-        text = msg["msg"][:DETAIL_MAX]
+        text = clean_bot_text(msg["msg"])
         if kind == "crash" and text.startswith(INVALID_OUTPUT_PREFIX):
             return INVALID_OUTPUT, text
         if startup:

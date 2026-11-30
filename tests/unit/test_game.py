@@ -649,3 +649,68 @@ def test_clk_format_hours():
     assert G.format_clk(3725.25) == "1:02:05.2"
     assert G.format_clk(0.0) == "0:00:00.0"
     assert G.format_clk(59.96) == "0:01:00.0"
+
+
+# --- fix round: termination order on the cap ply ----------------------------------------
+
+def test_threefold_completed_on_the_cap_ply_is_threefold():
+    w_moves = ["g1f3", "f3g1", "g1f3", "f3g1"]
+    b_moves = ["g8f6", "f6g8", "g8f6", "f6g8"]
+    out, *_ = run(w_moves, b_moves, GameConfig(ply_cap=8))
+    assert (out.plies, out.termination) == (8, "threefold_repetition")
+
+
+def test_fifty_moves_reached_on_the_cap_ply_is_fifty_moves():
+    cfg = GameConfig(book=tuple(FIFTY[:-1]), ply_cap=104)
+    out, *_ = run([], [FIFTY[-1]], cfg)
+    assert (out.plies, out.termination) == (104, "fifty_moves")
+
+
+# --- fix round: bot text in detail is sanitised -----------------------------------------
+
+NASTY = "ValueError: \ud800 \x1b[2J\x00 pwned"
+
+
+def test_bot_error_text_in_detail_is_sanitised():
+    out, *_ = run([err("exception", NASTY)], [])
+    assert out.termination == "exception"
+    out.detail.encode("utf-8")                      # no lone surrogates left
+    assert "\x1b" not in out.detail and "\x00" not in out.detail
+    assert "pwned" in out.detail and r"\ud800" in out.detail
+
+
+def test_startup_error_text_is_sanitised():
+    hello = Raw({"t": "error", "id": None, "kind": "startup", "msg": NASTY})
+    out, *_ = run([], [], white_kw={"hello": hello})
+    out.detail.encode("utf-8")
+    assert "\x1b" not in out.detail and "\x00" not in out.detail
+
+
+def test_illegal_uci_in_detail_is_sanitised():
+    out, *_ = run(["\x1b[2J\ud800"], [])
+    assert out.termination == "illegal_move"
+    out.detail.encode("utf-8")
+    assert "\x1b" not in out.detail
+
+
+def test_clean_bot_text_rules():
+    c = G.clean_bot_text
+    assert c("a\x1b[31mred\x1b[0m!") == "ared!"                  # ANSI CSI stripped
+    assert c("x\x1b]0;title\x07y") == "xy"                        # OSC stripped
+    assert c("tab\tnew\nline") == "tab\tnew\nline"                # \t and \n kept
+    assert c("nul\x00bel\x07del\x7f") == r"nul\x00bel\x07del\x7f"
+    assert c("bidi" + chr(0x202E) + "evil") == "bidi" + chr(92) + "u202eevil"  # format char
+    assert c("\ud800") == r"\ud800"
+    assert c("lone\x1b") == r"lone\x1b"
+    long = c("x" * 5000 + "END", limit=100)
+    assert len(long) <= 100 and long.endswith("END")
+
+
+# --- fix round: PGN header escaping -----------------------------------------------------
+
+def test_pgn_header_values_escape_backslash_then_quote():
+    cfg = GameConfig(headers={"White": 'a"b\\c', "Black": 'x\ny"]'})
+    out, *_ = run([SILENT], [], cfg)
+    lines = out.pgn.splitlines()
+    assert r'[White "a\"b\\c"]' in lines
+    assert r'[Black "x y\"]"]' in lines

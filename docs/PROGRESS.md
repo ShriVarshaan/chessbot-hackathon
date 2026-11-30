@@ -3,7 +3,7 @@
 Last updated: 2026-11-29. Read this file, then `docs/PLAN.md`, then `git log`.
 
 ## Current milestone
-**M1 / wave A: in progress.** 5 of 8 merged (T02, T03, T04, T08, T10a). M3 (rules engine: T02–T04) is verified on `main`. Open: T01, T05, T06.
+**M1 (harness core): waiting on T01's fix round.** It adds the minors and the runtime audit hook in `runner.py`. Wave A otherwise done: T02, T03, T04, T05, T06, T08, T10a and T10c are merged, and `main` passes 423 tests. Next, once T01 merges: dispatch T07a (sandbox; brief ready, with T01 hand-off notes) and T09 (kit tools; brief ready).
 
 ## Completed
 | Step | Commit | Evidence |
@@ -27,27 +27,32 @@ Last updated: 2026-11-29. Read this file, then `docs/PLAN.md`, then `git log`.
 3. **Before T07b picks N, re-run the CPU-speed and paced measurements on AC power in "Best performance" mode** (T00c ran on battery).
 
 ## Task status
-| ID | Status | Branch | Worktree | BASE | Review verdict |
-|---|---|---|---|---|---|
-| T00a–c | done | — | — | — | — |
-| T02 | **merged** `e8ecd86` | — | — | `aa491a6` | ready (round 0) |
-| T03 | **merged** `8973ddf` | — | — | `aa491a6` | ready (round 0) |
-| T04 | **merged** `e73b2d7` | — | — | `aa491a6` | ready after 1 fix round |
-| T08 | **merged** `b911bed` | — | — | `aa491a6` | ready (round 0) |
-| T10a | **merged** `75cee9c` | — | — | `aa491a6` | ready after 2 fix rounds |
-| T01 | implementing; 3 commits so far (`f10eb6e`), supervisor + its tests remaining | `task/T01-harness-core` | `.worktrees/T01` | `aa491a6` | pending (security-reviewer) |
-| T05 | fix round 1 (security review: NOT ready; 4 critical bypass classes, see `docs/reports/T05.md`) | `task/T05-rules` | `.worktrees/T05` | `aa491a6` | NOT ready → re-review |
-| T06 | fix round 1 (review: with fixes; PROTOCOL v1.2 names/title, bigger boards, clock throttle, pause) | `task/T06-display` | `.worktrees/T06` | `aa491a6` | with fixes → re-review |
+| ID | Status | Merge | Review |
+|---|---|---|---|
+| T02 Swiss | merged | `e8ecd86` | ready (round 0) |
+| T03 standings | merged | `8973ddf` | ready (round 0) |
+| T04 knockout | merged | `e73b2d7` | 1 fix round |
+| T05 static rules | merged | `83330f3` | 3 security fix rounds; residual risk moved to the runtime audit hook |
+| T06 display | merged | `67195a0` | 1 fix round |
+| T08 baselines | merged | `b911bed` | ready (round 0) |
+| T10a store | merged | `75cee9c` | 2 fix rounds |
+| T10c tournament | merged | `9d57643` | 1 fix round |
+| T01 harness | **fix round 1 running**: minors 1–6, SIGTERM/SIGINT handling, `--require-nondumpable`, **runtime audit hook (item 7)** | branch `task/T01-harness-core`, worktree `.worktrees/T01`, BASE `aa491a6` | security review: ready, minors only |
+| T07a sandbox | brief ready (`docs/briefs/T07a.md`, with T01 hand-off notes) | waits for T01 | — |
+| T09 kit tools | brief ready | waits for T01 | — |
+| T10b scheduler, T10d CLI, T11 checker, T12 server, T13 dummy bots, T18a README | briefs not yet written | — | — |
 
-**Resuming mid-wave:** subagents don't survive a session restart. For each open branch: `git -C .worktrees/<id> log aa491a6..HEAD` and `git status`. Then either re-dispatch from the brief plus the review findings in `docs/reports/<id>.md`, or review what's committed. On 2026-11-29 the 5-hour usage limit interrupted T01 and T06 mid-task; both were resumed on 2026-11-30.
+**Resuming:** `git -C .worktrees/T01 log aa491a6..HEAD` and `git status`. The fix-round items are listed in `docs/reports/T01.md` (security review section) and in the orchestrator message summarised there: items 1–6 plus the audit hook (item 7).
 
 ## Unmerged branches
-- `task/T01-harness-core`, `task/T05-rules`, `task/T06-display` (in progress)
+- `task/T01-harness-core` (fix round running)
 
 ## Open decisions
 None. Topology is decided: WSL Ubuntu (B).
 
 ## Known issues
+- **Flaky Playwright tests under load** (`tests/frontend/test_display.py`): `test_en_passant_and_promotion` and `test_reconnect_badge_and_recovery` occasionally time out when the full suite runs alongside other heavy jobs; they pass on re-run. To be hardened in T12, which touches the frontend tests anyway.
+- **The WSL `test_scaffold` gitignore test fails inside worktrees** (Linux git can't read a Windows-path `.git` pointer). Environment only; it passes on Windows and in a normal checkout.
 - The python-chess 1.11.2 import emits a DeprecationWarning under Python 3.14 (`asyncio.DefaultEventLoopPolicy`). This is upstream and harmless; the sandbox uses 3.12.
 - PROTOCOL v1.2 (2026-11-29): the display events carry team names and the title.
 - The usage limit can interrupt long waves. Keep this file current so work can resume.

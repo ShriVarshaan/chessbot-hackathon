@@ -4,6 +4,7 @@
   var HOLD_MS = 4000;
   var reduced = window.matchMedia("(prefers-reduced-motion: reduce)");
 
+  var q = new URLSearchParams(location.search);
   var state = { n: 0, views: [], names: {}, standings: [], bracket: null, status: null, view: "boards" };
   var $ = function (id) { return document.getElementById(id); };
   var grid = $("grid");
@@ -51,14 +52,21 @@
     card.dataset.slot = i;
     var inner = el("div", "inner");
     var col = el("div", "col");
-    var bar = {};
+    var bar = {}, m1, m2;
     ["black", "white"].forEach(function (c) {
       var b = el("div", "bar " + c);
       b.dataset.color = c;
       var dot = el("span", "dot");
       var nm = el("span", "name");
       var ck = el("span", "clock", "");
-      b.appendChild(dot); b.appendChild(nm); b.appendChild(ck);
+      b.appendChild(dot); b.appendChild(nm);
+      if (c === "black") {
+        var meta = el("span", "meta");
+        m1 = el("span", "meta-stage"); m2 = el("span", "meta-id");
+        meta.appendChild(m1); meta.appendChild(m2);
+        b.appendChild(meta);
+      }
+      b.appendChild(ck);
       bar[c] = { root: b, name: nm, clock: ck };
     });
     var wrap = el("div", "boardwrap");
@@ -70,10 +78,7 @@
     var wait = el("div", "waiting", "Waiting for next game");
     wrap.appendChild(bd); wrap.appendChild(banner); wrap.appendChild(wait);
     col.appendChild(bar.black.root); col.appendChild(wrap); col.appendChild(bar.white.root);
-    var meta = el("div", "meta");
-    var m1 = el("div", "meta-stage"), m2 = el("div", "meta-id");
-    meta.appendChild(m1); meta.appendChild(m2);
-    inner.appendChild(col); inner.appendChild(meta);
+    inner.appendChild(col);
     card.appendChild(inner);
     var v = {
       i: i, card: card, bar: bar, banner: banner, b1: b1, b2: b2, m1: m1, m2: m2,
@@ -136,23 +141,28 @@
   }
 
   /* ---------- clock loop (the only per-frame JS) ---------- */
-  var loopHandle = null, loopIsRaf = false;
+  var loopHandle = null;
   function anyTicking() { return state.views.some(function (v) { return v.tick; }); }
-  function stopLoop() {
-    if (loopHandle == null) return;
-    if (loopIsRaf) cancelAnimationFrame(loopHandle); else clearTimeout(loopHandle);
-    loopHandle = null;
-  }
+  function stopLoop() { if (loopHandle != null) { clearTimeout(loopHandle); loopHandle = null; } }
   function loop() {
     loopHandle = null;
+    if (state.view !== "boards") return;            // no DOM work while hidden; showView restarts
     var now = performance.now();
     state.views.forEach(function (v) { if (v.tick) renderClocks(v, now); });
-    if (!anyTicking()) return;
-    if (document.hidden) { loopIsRaf = false; loopHandle = setTimeout(loop, 100); }
-    else { loopIsRaf = true; loopHandle = requestAnimationFrame(loop); }
+    if (anyTicking()) loopHandle = setTimeout(loop, 100);
   }
-  function ensureLoop() { if (loopHandle == null && anyTicking()) loop(); }
-  document.addEventListener("visibilitychange", function () { stopLoop(); ensureLoop(); });
+  function ensureLoop() { if (loopHandle == null && state.view === "boards" && anyTicking()) loop(); }
+
+  function freezeClocks() {
+    var now = performance.now();
+    state.views.forEach(function (v) {
+      if (!v.tick) return;
+      v.clocks[v.tick] = Math.max(0, v.clocks[v.tick] - (now - v.t0) / 1000);
+      v.tick = null;
+      renderClocks(v, now);
+    });
+    stopLoop();
+  }
 
   /* ---------- game loading ---------- */
   function loadGame(v, d, instantMoves, turnColor) {
@@ -248,7 +258,9 @@
   }
 
   /* ---------- snapshot ---------- */
+  function setTitle(t) { $("title").textContent = t; document.title = t; }
   function applySnapshot(s) {
+    if (s.title && !q.get("title")) setTitle(s.title);
     state.views.forEach(function (v) { v.card.remove(); });
     state.views = [];
     state.names = state.names || {};
@@ -276,6 +288,7 @@
     pill.classList.toggle("paused", !!s.paused);
     $("status-msg").textContent = s.message || "";
     document.body.classList.toggle("is-paused", !!s.paused);
+    if (s.paused) freezeClocks();
   }
 
   /* ---------- standings ---------- */
@@ -289,7 +302,7 @@
       var tr = document.createElement("tr");
       var cells = [
         [r.rank, "num rank"],
-        [r.name || r.team_name || nameOf(r.team_id), "team"],
+        [r.name != null ? r.name : nameOf(r.team_id), "team"],
         [num(r.score), "num score"], [num(r.buchholz), "num"],
         [num(r.head_to_head), "num"], [num(r.sonneborn_berger), "num"], [r.wins, "num"]
       ];
@@ -313,10 +326,10 @@
         var box = el("div", "match");
         box.dataset.match = m.match_id;
         var sc = m.score || [null, null];
-        [[m.high_seed, sc[0]], [m.low_seed, sc[1]]].forEach(function (pair) {
+        [[m.high_seed, sc[0], m.high_name], [m.low_seed, sc[1], m.low_name]].forEach(function (pair) {
           var row = el("div", "side");
           var id = pair[0];
-          var label = id == null ? (st[0] === "qf" ? "bye" : "TBD") : nameOf(id);
+          var label = id == null ? (st[0] === "qf" ? "bye" : "TBD") : (pair[2] != null ? pair[2] : nameOf(id));
           var nm = el("span", "sname" + (id == null ? " empty" : ""), label);
           var s = el("span", "sscore", pair[1] == null ? "" : String(pair[1]));
           if (id != null && m.winner === id) row.classList.add("win");
@@ -337,6 +350,11 @@
       $("view-" + n).hidden = n !== name;
       $("tab-" + n).setAttribute("aria-selected", n === name ? "true" : "false");
     });
+    if (name === "boards") {
+      var now = performance.now();
+      state.views.forEach(function (v) { renderClocks(v, now); });
+      ensureLoop();
+    }
   }
   $("tabs").addEventListener("click", function (e) {
     var b = e.target.closest("button[data-view]");
@@ -382,8 +400,7 @@
     });
   }
 
-  var q = new URLSearchParams(location.search);
-  if (q.get("title")) $("title").textContent = q.get("title");
+  if (q.get("title")) setTitle(q.get("title"));
   setLayout(0);
   applyStandings([]);
   applyBracket(null);

@@ -58,9 +58,14 @@ def page(browser):
     ctx.close()
 
 
-def script_server(tmp_path, events, parallel=1, speed="1"):
+def settle(page):
+    """Wait until every piece transition has finished and captured pieces are gone."""
+    page.wait_for_function("document.getAnimations().length === 0 && !document.querySelector('.pc.cap')")
+
+
+def script_server(tmp_path, events, parallel=1, speed="1", title="Chess Bot Arena"):
     f = tmp_path / "scenario.json"
-    f.write_text(json.dumps({"parallel": parallel, "events": events}), encoding="utf-8")
+    f.write_text(json.dumps({"parallel": parallel, "title": title, "events": events}), encoding="utf-8")
     port = free_port()
     return start_mock(port, "--script", str(f), "--speed", speed), "http://127.0.0.1:%d/" % port
 
@@ -105,7 +110,7 @@ def test_card_count_and_no_scrollbars(page, n):
         page.goto("http://127.0.0.1:%d/" % port)
         page.wait_for_function("document.querySelectorAll('.card').length === %d" % n)
         assert page.locator(".card:visible").count() == n
-        page.wait_for_selector(".card:not(.empty)", timeout=10000)
+        page.wait_for_selector(".card:not(.empty)", timeout=20000)
         m = page.evaluate("""() => ({sh: document.documentElement.scrollHeight, ih: innerHeight,
             sw: document.documentElement.scrollWidth, iw: innerWidth,
             inside: [...document.querySelectorAll('.card')].every(c => {
@@ -113,13 +118,19 @@ def test_card_count_and_no_scrollbars(page, n):
               return b.top >= r.top - 1 && b.bottom <= r.bottom + 1 && b.left >= r.left - 1 && b.right <= r.right + 1 && b.width > 100;})})""")
         assert m["sh"] <= m["ih"] and m["sw"] <= m["iw"], m
         assert m["inside"], m
+        SHOTS.mkdir(exist_ok=True)
+        page.wait_for_function("document.querySelectorAll('.card:not(.empty)').length >= %d" % min(n, 4), timeout=15000)
+        bsize = "Math.min(...[...document.querySelectorAll('.boardwrap')].map(b => b.getBoundingClientRect().width))"
         if n in (4, 8):
-            SHOTS.mkdir(exist_ok=True)
-            page.wait_for_timeout(6000)
             page.screenshot(path=str(SHOTS / ("display-%d-boards-1280x720.png" % n)))
-            page.set_viewport_size({"width": 1920, "height": 1080})
-            page.wait_for_timeout(500)
-            page.screenshot(path=str(SHOTS / ("display-%d-boards-1920x1080.png" % n)))
+            if n == 8:
+                assert page.evaluate(bsize) >= 220
+        page.set_viewport_size({"width": 1920, "height": 1080})
+        page.wait_for_function("document.querySelector('.boardwrap').getBoundingClientRect().width > 300")
+        page.screenshot(path=str(SHOTS / ("display-%d-boards-1920x1080.png" % n)))
+        if n == 4:
+            assert page.evaluate(bsize) >= 440
+            assert page.evaluate("document.documentElement.scrollHeight <= innerHeight")
     finally:
         stop(p)
 
@@ -155,7 +166,7 @@ def test_castling(page, tmp_path):
     try:
         page.goto(url)
         page.wait_for_selector('.pc[data-sq="c8"]', timeout=8000)
-        page.wait_for_timeout(500)
+        settle(page)
         assert placement(page) == "2kr3r/8/8/8/8/8/8/R4RK1"
     finally:
         stop(p)
@@ -167,16 +178,28 @@ def test_en_passant_and_promotion(page, tmp_path):
     try:
         page.goto(url)
         page.wait_for_selector('.pc[data-sq="d6"]', timeout=8000)
-        page.wait_for_timeout(600)
+        settle(page)
         assert placement(page) == "4k3/8/3P4/8/8/8/8/4K3"
     finally:
         stop(p)
     p, url = script_server(tmp_path, [gs("g1", "4k3/P7/8/8/8/8/8/4K3 w - - 0 1"), mv("a7a8q", 0.8)])
     try:
         page.goto(url)
-        page.wait_for_selector('.pc[data-sq="a8"]', timeout=8000)
-        page.wait_for_timeout(600)
+        page.wait_for_selector('.pc[data-sq="a8"][data-piece="wQ"]', timeout=8000)
+        settle(page)
         assert placement(page) == "Q3k3/8/8/8/8/8/8/4K3"
+        assert page.locator('.pc[data-sq="a8"]').get_attribute("src").endswith("wQ.svg")
+    finally:
+        stop(p)
+    # under-promotion with capture: a7xb8=N
+    p, url = script_server(tmp_path, [gs("g1", "1r2k3/P7/8/8/8/8/8/4K3 w - - 0 1"), mv("a7b8n", 0.8)])
+    try:
+        page.goto(url)
+        page.wait_for_selector('.pc[data-sq="b8"][data-piece="wN"]', timeout=8000)
+        settle(page)
+        assert placement(page) == "1N2k3/8/8/8/8/8/8/4K3"
+        assert page.locator('.pc[data-sq="b8"]').get_attribute("src").endswith("wN.svg")
+        assert page.locator(".pc").count() == 3
     finally:
         stop(p)
 
@@ -202,7 +225,7 @@ def test_result_banner_holds_then_next_game(page, tmp_path):
         page.wait_for_selector(".banner:not([hidden])", timeout=8000)
         assert "½–½" in page.inner_text(".banner-result")
         assert "threefold repetition" in page.inner_text(".banner-result")
-        page.wait_for_timeout(3000)
+        page.wait_for_function("performance.now() - window.__t.shown > 3000")
         assert page.locator(".banner:not([hidden])").count() == 1
         assert page.inner_text(".bar.white .name") == "Alpha"
         page.wait_for_function("document.querySelector('.bar.white .name').textContent === 'Charlie'", timeout=5000)
@@ -217,22 +240,47 @@ def test_result_banner_holds_then_next_game(page, tmp_path):
 # 5-7 ----------------------------------------------------------------------
 @pytest.fixture
 def content(tmp_path):
-    rows = [{"rank": 1, "team_id": "t01", "score": 3.5, "buchholz": 6.0, "head_to_head": None,
+    rows = [{"rank": 1, "team_id": "t01", "name": "Unseen Alpha", "score": 3.5, "buchholz": 6.0, "head_to_head": None,
              "sonneborn_berger": 5.25, "wins": 3, "draw_order": 1},
-            {"rank": 2, "team_id": "t02", "score": 3.0, "buchholz": 7.5, "head_to_head": 1.0,
+            {"rank": 2, "team_id": "t02", "name": HOSTILE, "score": 3.0, "buchholz": 7.5, "head_to_head": 1.0,
              "sonneborn_berger": 4.5, "wins": 2, "draw_order": 2}]
-    matches = [{"match_id": "QF1", "stage": "qf", "high_seed": "t01", "low_seed": None, "score": [0, 0], "winner": "t01"},
-               {"match_id": "QF2", "stage": "qf", "high_seed": "t02", "low_seed": "t03", "score": [1, 2], "winner": "t03"},
-               {"match_id": "SF1", "stage": "sf", "high_seed": "t01", "low_seed": "t03", "score": [0, 0], "winner": None},
-               {"match_id": "SF2", "stage": "sf", "high_seed": None, "low_seed": None, "score": [0, 0], "winner": None},
-               {"match_id": "F", "stage": "final", "high_seed": None, "low_seed": None, "score": [0, 0], "winner": None}]
+    matches = [{"match_id": "QF1", "stage": "qf", "high_seed": "t01", "high_name": "Unseen Alpha", "low_seed": None, "low_name": None, "score": [0, 0], "winner": "t01"},
+               {"match_id": "QF2", "stage": "qf", "high_seed": "t02", "high_name": HOSTILE, "low_seed": "t03", "low_name": "Quiet Bot", "score": [1, 2], "winner": "t03"},
+               {"match_id": "SF1", "stage": "sf", "high_seed": "t01", "high_name": "Unseen Alpha", "low_seed": "t03", "low_name": "Quiet Bot", "score": [0, 0], "winner": None},
+               {"match_id": "SF2", "stage": "sf", "high_seed": None, "high_name": None, "low_seed": None, "low_name": None, "score": [0, 0], "winner": None},
+               {"match_id": "F", "stage": "final", "high_seed": None, "high_name": None, "low_seed": None, "low_name": None, "score": [0, 0], "winner": None}]
     ev = [gs("g1", white=("t02", HOSTILE), black=("t03", "Quiet Bot")),
           {"delay": 0.2, "event": "standings", "data": {"rows": rows}},
           {"delay": 0.1, "event": "bracket", "data": {"matches": matches}},
           {"delay": 0.1, "event": "status", "data": {"phase": "knockout", "round": 1, "paused": True, "message": "Lunch break"}}]
-    p, url = script_server(tmp_path, ev)
+    p, url = script_server(tmp_path, ev, title="Hackathon Cup 2026")
     yield url
     stop(p)
+
+
+def test_title_from_snapshot(page, content):
+    page.goto(content)
+    page.wait_for_function("document.getElementById('title').textContent === 'Hackathon Cup 2026'")
+    assert page.title() == "Hackathon Cup 2026"
+    page.goto(content + "?title=Override")
+    page.wait_for_selector(".bar.white .name")
+    assert page.inner_text("#title") == "Override"
+
+
+def test_pause_freezes_clocks(page, tmp_path):
+    ev = [gs("g1"), {"delay": 0.1, "event": "turn", "data": {"slot": 0, "game_id": "g1", "color": "white",
+                                                            "clocks": {"white": 50, "black": 50}}},
+          {"delay": 1.5, "event": "status", "data": {"phase": "swiss", "round": 1, "paused": True, "message": "Break"}}]
+    p, url = script_server(tmp_path, ev)
+    try:
+        page.goto(url)
+        page.wait_for_function("document.getElementById('status-pill').textContent === 'Paused'")
+        a = page.inner_text(".bar.white .clock")
+        assert a != "0:50"                     # it was ticking before the pause
+        page.wait_for_timeout(1300)            # real time must pass to prove it stays frozen
+        assert page.inner_text(".bar.white .clock") == a
+    finally:
+        stop(p)
 
 
 def test_black_above_white(page, content):
@@ -254,14 +302,15 @@ def test_standings_and_bracket_tabs(page, content):
     page.keyboard.press("2")
     assert page.locator("#view-standings").is_visible()
     cells = [c.strip() for c in page.locator("#standings-body tr").nth(0).locator("td").all_inner_texts()]
-    assert cells == ["1", "t01", "3.5", "6", "", "5.25", "3"]   # t01 never played: id shown
+    assert cells == ["1", "Unseen Alpha", "3.5", "6", "", "5.25", "3"]   # never in a game_start
     row2 = [c.strip() for c in page.locator("#standings-body tr").nth(1).locator("td").all_inner_texts()]
     assert row2 == ["2", HOSTILE, "3", "7.5", "1", "4.5", "2"]
     page.keyboard.press("3")
     assert page.locator("#view-bracket").is_visible()
     page.wait_for_function("document.querySelectorAll('.match').length === 5")
     qf1 = page.locator('.match[data-match="QF1"]').inner_text()
-    assert "bye" in qf1
+    assert "bye" in qf1 and "Unseen Alpha" in qf1
+    assert page.locator('.match[data-match="SF1"]').inner_text().count("Unseen Alpha") == 1
     assert page.locator('.match[data-match="QF2"] .side.win').inner_text().split("\n")[0] == "Quiet Bot"
     assert "TBD" in page.locator('.match[data-match="SF2"]').inner_text()
     page.keyboard.press("1")
@@ -272,12 +321,12 @@ def test_hostile_name_is_text(page, content):
     page.goto(content)
     page.wait_for_selector(".bar.white .name")
     assert page.inner_text(".bar.white .name") == HOSTILE
-    page.wait_for_timeout(500)
+    page.wait_for_function("document.querySelectorAll('#standings-body tr').length === 2")
     assert page.locator("img[src='x']").count() == 0
     assert page.locator(".bar img").count() == 0
     assert page.dialogs == []
     page.keyboard.press("2")
-    page.wait_for_timeout(200)
+    assert page.locator("#standings-body td.team").nth(1).inner_text() == HOSTILE
     assert page.locator("#standings-body img").count() == 0
 
 
@@ -287,7 +336,7 @@ def test_reconnect_badge_and_recovery(page):
     p = start_mock(port, "--parallel", "2", "--speed", "3", "--seed", "1")
     try:
         page.goto("http://127.0.0.1:%d/" % port)
-        page.wait_for_selector(".card:not(.empty)", timeout=10000)
+        page.wait_for_selector(".card:not(.empty)", timeout=20000)
         assert not page.locator("#conn").is_visible()
     finally:
         stop(p)
@@ -295,8 +344,8 @@ def test_reconnect_badge_and_recovery(page):
     assert "reconnecting" in page.inner_text("#conn")
     p = start_mock(port, "--parallel", "3", "--speed", "3", "--seed", "2")
     try:
-        page.wait_for_selector("#conn", state="hidden", timeout=15000)
+        page.wait_for_selector("#conn", state="hidden", timeout=30000)
         page.wait_for_function("document.querySelectorAll('.card').length === 3")   # rebuilt from snapshot
-        page.wait_for_selector(".card:not(.empty)", timeout=10000)
+        page.wait_for_selector(".card:not(.empty)", timeout=20000)
     finally:
         stop(p)

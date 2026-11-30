@@ -43,7 +43,8 @@ SCHOLAR = ["e2e4", "e7e5", "f1c4", "b8c6", "d1h5", "g8f6", "h5f7"]
 class State:
     """Authoritative mock state; apply() both updates it and lets callers broadcast."""
 
-    def __init__(self, parallel):
+    def __init__(self, parallel, title="Chess Bot Arena"):
+        self.title = title
         self.lock = threading.RLock()
         self.parallel = parallel
         self.slots = [None] * parallel
@@ -55,7 +56,7 @@ class State:
 
     def snapshot(self):
         with self.lock:
-            return {"layout": {"parallel": self.parallel}, "slots": json.loads(json.dumps(self.slots)),
+            return {"title": self.title, "layout": {"parallel": self.parallel}, "slots": json.loads(json.dumps(self.slots)),
                     "standings": self.standings, "bracket": self.bracket, "status": self.status}
 
     def publish(self, event, data):
@@ -342,7 +343,8 @@ class Default:
                 sc, wins, _ = self.scores[t]
                 rows.append({"rank": r, "team_id": t, "score": sc, "buchholz": round(sc * 1.5, 1),
                              "head_to_head": 0.5 if r % 3 == 0 else None,
-                             "sonneborn_berger": round(sc * 0.75, 2), "wins": wins, "draw_order": r})
+                             "sonneborn_berger": round(sc * 0.75, 2), "wins": wins, "draw_order": r,
+                             "name": NAMES[t]})
         self.s.publish("standings", {"rows": rows})
 
     def meta_loop(self):
@@ -384,6 +386,7 @@ class Default:
         for mid, m in bs.items():
             win = win_of(m)
             matches.append({"match_id": mid, "stage": m[0], "high_seed": m[1], "low_seed": m[2],
+                            "high_name": NAMES.get(m[1]), "low_name": NAMES.get(m[2]),
                             "score": m[3], "winner": win})
         self.s.publish("bracket", {"matches": matches})
 
@@ -428,7 +431,8 @@ def main(argv=None):
     a = ap.parse_args(argv)
 
     script = json.loads(Path(a.script).read_text(encoding="utf-8")) if a.script else None
-    state = State(script.get("parallel", a.parallel) if script else a.parallel)
+    state = State(script.get("parallel", a.parallel) if script else a.parallel,
+                  script.get("title", "Chess Bot Arena") if script else "Chess Bot Arena (mock)")
     hooks = {"on_client": lambda: None}
     if script:
         sc = Scripted(state, a.speed, script)

@@ -3,7 +3,11 @@
 Last updated: 2026-11-29. Read this file, then `docs/PLAN.md`, then `git log`.
 
 ## Current milestone
-**M1 (harness core): waiting on T01's fix round.** It adds the minors and the runtime audit hook in `runner.py`. Wave A otherwise done: T02, T03, T04, T05, T06, T08, T10a and T10c are merged, and `main` passes 423 tests. Next, once T01 merges: dispatch T07a (sandbox; brief ready, with T01 hand-off notes) and T09 (kit tools; brief ready).
+**M1 complete (2026-11-30).** Starting wave B: T07a (sandbox), T09 (kit tools), T01b (audit-hook hardening), T05b (static module-tamper rule).
+
+M1 verification:
+- Windows `pytest -m "not docker"`: 621 passed, 40 skipped (POSIX-only)
+- WSL `tests/unit` + `tests/integration/test_supervisor.py`: 647 passed
 
 ## Completed
 | Step | Commit | Evidence |
@@ -37,7 +41,8 @@ Last updated: 2026-11-29. Read this file, then `docs/PLAN.md`, then `git log`.
 | T08 baselines | merged | `b911bed` | ready (round 0) |
 | T10a store | merged | `75cee9c` | 2 fix rounds |
 | T10c tournament | merged | `9d57643` | 1 fix round |
-| T01 harness | **fix round 1 running**: minors 1–6, SIGTERM/SIGINT handling, `--require-nondumpable`, **runtime audit hook (item 7)** | branch `task/T01-harness-core`, worktree `.worktrees/T01`, BASE `aa491a6` | security review: ready, minors only |
+| T01 harness | merged | `5c2fe22` | 2 security reviews; audit hook = tripwire until T01b |
+| T13 dummy bots | merged | `9fcb252` | 1 fix round |
 | T07a sandbox | brief ready (`docs/briefs/T07a.md`, with T01 hand-off notes) | waits for T01 | — |
 | T09 kit tools | brief ready | waits for T01 | — |
 | T10b scheduler, T10d CLI, T11 checker, T12 server, T13 dummy bots, T18a README | briefs not yet written | — | — |
@@ -45,7 +50,7 @@ Last updated: 2026-11-29. Read this file, then `docs/PLAN.md`, then `git log`.
 **Resuming:** `git -C .worktrees/T01 log aa491a6..HEAD` and `git status`. The fix-round items are listed in `docs/reports/T01.md` (security review section) and in the orchestrator message summarised there: items 1–6 plus the audit hook (item 7).
 
 ## Unmerged branches
-- `task/T01-harness-core` (fix round running)
+- (wave B branches, listed in the task table as they're created)
 
 ## Open decisions
 None. Topology is decided: WSL Ubuntu (B).

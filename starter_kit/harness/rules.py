@@ -660,10 +660,22 @@ class _Checker(ast.NodeVisitor):
             self.add("RESTRICTED_ATTR", node.lineno,
                      f"Reaching `{a}` through another module or object isn't allowed.",
                      "Import what you need directly (for paths: `import os.path`).")
+        if not isinstance(node.ctx, ast.Load):
+            self._tamper(bases, node.lineno)   # X.attr = ... / del X.attr on an imported module
         if isinstance(node.ctx, ast.Load) and id(node) not in self.ok_values:
             for r in self.resolve_all(node):
                 self._module_as_value(r, node.lineno)
         self.generic_visit(node)
+
+    def _tamper(self, bases: tuple[str, ...], line: int) -> None:
+        """Writing to an attribute of an imported (non-team) module is never allowed."""
+        for b in bases:
+            if not _is_local_name(b, self.local):
+                self.add("MODULE_ATTR_WRITE", line,
+                         f"Changing an attribute of the imported module `{b}` isn't allowed.",
+                         "Don't change attributes of imported modules. Keep your own state in your own "
+                         "variables or classes.")
+                return
 
     def visit_Constant(self, node: ast.Constant) -> None:
         v = node.value
@@ -792,6 +804,8 @@ class _Checker(ast.NodeVisitor):
         if isinstance(f, ast.Name) and f.id in DYN_NAMES:
             self.approved.add(id(f))
             args = node.args
+            if f.id in ("setattr", "delattr") and args:
+                self._tamper(self.resolve_all(args[0]), node.lineno)
             lit = self._literal_name(args[1]) if len(args) >= 2 and not any(
                 isinstance(x, ast.Starred) for x in args) else None
             if lit is None or _is_dunder(lit):

@@ -3,11 +3,23 @@
 Last updated: 2026-11-29. Read this file, then `docs/PLAN.md`, then `git log`.
 
 ## Current milestone
-**M1 complete (2026-11-30).** Starting wave B: T07a (sandbox), T09 (kit tools), T01b (audit-hook hardening), T05b (static module-tamper rule).
+**Wave B (M2 sandbox, M4 kit, M5 security layers) in progress.** M1 complete and pushed (`ad1a237`).
 
-M1 verification:
-- Windows `pytest -m "not docker"`: 621 passed, 40 skipped (POSIX-only)
-- WSL `tests/unit` + `tests/integration/test_supervisor.py`: 647 passed
+Merged in wave B so far:
+- T05b `MODULE_ATTR_WRITE` rule (`b33dd13`)
+- T09 `play.py`/`check.py` (`d76de37`)
+- T13 dummy bots (`9fcb252`)
+
+Running (all resumed 2026-11-30 after a usage-limit stop):
+
+| Task | Branch | State |
+|---|---|---|
+| T07a sandbox | `task/T07a-sandbox` | CPU slots committed (`d483781`); Dockerfile, transport and tests uncommitted |
+| T01b hook hardening | `task/T01b-hook-hardening` | `dbfdd03` committed; attack verification in progress |
+| T18a README | `task/T18a-readme` | not started yet |
+
+Briefs ready, not dispatched: T10b scheduler (needs T07a merged).
+Briefs still to write: T10d CLI, T11 checker command, T12 SSE server, T14 integration, T15 timing study, T17 anti-cheat, T21 Linux setup.
 
 ## Completed
 | Step | Commit | Evidence |

@@ -49,10 +49,15 @@ pip install vendor/chess-1.11.2*
 python play.py bots/minimax_bot bots/random_bot --games 2
 ```
 
+(Add `--quiet` to hide the move lists.)
+
 **3. Open the template and edit it.**
 
 Open `bot.py` in your editor. Change `get_move()` so it plays a better move
 than a random one.
+
+An unchanged `bot.py` plays random moves. It will mostly draw by the
+150-ply cap. That is expected until you change it.
 
 **4. Play your bot against a simple example.**
 
@@ -141,8 +146,8 @@ opening**, so neither bot gets an easier start.
 - raises an exception
 - crashes
 - takes longer than 10 s to import
-- prints broken output on the protocol channel. You can't do this by
-  accident: `print` is safe, see the tips.
+- writes directly to the channel the referee uses to talk to your bot.
+  Normal `print` is safe; it goes to a log.
 
 ### Clocks
 
@@ -224,6 +229,7 @@ The allowed imports are:
 - `sys`, but only `setrecursionlimit`, `getrecursionlimit`, `maxsize`,
   `getsizeof` and `version_info`
 - `os.path`
+- `__future__` (for example `from __future__ import annotations`)
 - your own helper `.py` files in your submission
 
 **Anything else is rejected by the checker.** If you need something that is
@@ -315,6 +321,10 @@ Python **3.12** in the tournament. Locally, **3.9 or newer** is fine.
 To a log file that only the organisers can see. Print debugging is fine.
 Players never see the log.
 
+When you test locally, `play.py` shows the last lines of your bot's error
+output whenever it loses through its own fault: a crash, an exception or an
+illegal move. That is how you debug. Read those lines first.
+
 ---
 
 ## Commands reference
@@ -356,6 +366,9 @@ Examples:
 python play.py bot.py bots/greedy_bot --games 4
 python play.py bot.py bots/minimax_bot --games 2 --quiet
 ```
+
+To try the tournament's start positions, use `--opening all` or
+`--opening random`.
 
 ### `check.py`
 

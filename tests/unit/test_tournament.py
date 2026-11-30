@@ -360,6 +360,11 @@ def test_dq_after_round_three_is_paired_turns_queued_games_into_forfeit_wins(tmp
     assert [(r.team_id, r.score, r.buchholz) for r in rows] == [
         ("d", 4.0, 10.0), ("b", 3.0, 9.0), ("c", 3.0, 9.0), ("a", 2.0, 8.0)]
     assert [r.rank for r in rows] == [1, 2, 3, 4]
+    # the disqualified team is left out of the knockout seeds: 3 seeds -> semi-finals, d has a bye
+    specs = t.advance()
+    assert store.load_round(Stage.QF, 0) == {"seeds": ["d", "b", "c"]}
+    assert [s.game_id for s in specs] == ["SF2-G1", "SF2-G2"]
+    assert (specs[0].white, specs[0].black) == ("b", "c")
 
 
 def test_dq_with_void_gives_past_opponents_the_bye_value(tmp_path):
@@ -711,3 +716,179 @@ def test_knockout_needs_two_eligible_teams(tmp_path):
     t.disqualify("b", "y")
     with pytest.raises(TournamentError):
         t.advance()
+
+
+# ---------------------------------------------------------------- full runs
+
+FIFTEEN = [(f"team-{i:02d}", f"Team {i:02d}") for i in range(1, 16)]
+
+
+def scripted(spec):
+    """Pure function of the game id: 40% White wins, 40% Black wins, 20% draw."""
+    k = zlib.crc32(spec.game_id.encode()) % 10
+    return "1-0" if k < 4 else "0-1" if k < 8 else DRAW
+
+
+def run_to_champion(tmp_path, sub, seed=20261129, outcome=scripted):
+    store = Store(tmp_path / sub)
+    t = Tournament(store, make_cfg(4, seed=seed))
+    t.register(FIFTEEN)
+    log = []
+    for _ in range(40):
+        if t.phase() == "done":
+            break
+        t.advance()
+        specs = queued(store)
+        assert specs, f"stuck in phase {t.phase()} at {t.current()}"
+        for s in specs:
+            res = finish(store, t, s, outcome(s))
+            log.append((s.game_id, s.white, s.black, res.result))
+    assert t.phase() == "done"
+    return store, t, log
+
+
+def test_full_fifteen_team_tournament(tmp_path):
+    store, t, log = run_to_champion(tmp_path, "run")
+    swiss = [(s, st) for s, st in store.games(stage=Stage.SWISS)]
+    assert len(swiss) == 4 * 7 * 2
+    assert all(st is GameStatus.DONE for _, st in swiss)
+    rounds = {r: p for st, r, p in store.rounds() if st is Stage.SWISS}
+    assert sorted(rounds) == [1, 2, 3, 4]
+    byes = [p["bye"] for _, p in sorted(rounds.items())]
+    assert None not in byes and len(set(byes)) == 4                  # a fresh team every round
+    pairs = [frozenset(p) for r in rounds.values() for p in r["pairings"]]
+    assert all(len(r["pairings"]) == 7 for r in rounds.values())
+    assert len(pairs) == 28 and len(set(pairs)) == 28                # no rematch
+    by_id = {s.game_id: s for s, _ in swiss}
+    for r, payload in rounds.items():
+        for board, (w, b) in enumerate(payload["pairings"], start=1):
+            g1, g2 = by_id[f"S{r}-B{board}-G1"], by_id[f"S{r}-B{board}-G2"]
+            assert (g1.white, g1.black) == (w, b) and (g2.white, g2.black) == (b, w)
+            assert g1.opening_index == g2.opening_index == r
+    # every team has exactly 4 round entries, and the bye entries are 1.0 unplayed
+    entries = t.round_entries()
+    assert len(entries) == 15 * 4
+    for e in entries:
+        if e.opponent is None:
+            assert (e.points, e.played) == (1.0, False) and e.team_id == byes[e.round - 1]
+    # 56 games worth one point each plus four byes
+    assert sum(r.score for r in t.standings()) == 60.0
+    assert [r.rank for r in t.standings()] == list(range(1, 16))
+
+    seeds = store.load_round(Stage.QF, 0)["seeds"]
+    assert seeds == [r.team_id for r in t.standings()][:8]
+
+    # knockout shape: 8 QF + 4 SF + 4 F games, plus an Armageddon exactly for tied matches
+    ko = {s.game_id: s for s, _ in store.games() if s.stage is not Stage.SWISS}
+    regular = [g for g in ko if not g.endswith("-ARM")]
+    assert sorted(g for g in regular if g.startswith("QF")) == [
+        f"QF{m}-G{g}" for m in range(1, 5) for g in (1, 2)]
+    assert sorted(g for g in regular if g.startswith("SF")) == [
+        f"SF{m}-G{g}" for m in (1, 2) for g in (1, 2)]
+    assert sorted(g for g in regular if g.startswith("F-")) == [f"F-G{g}" for g in range(1, 5)]
+    res = {r.game_id: r for r in store.results()}
+    tied = set()
+    for mid in ["QF1", "QF2", "QF3", "QF4", "SF1", "SF2", "F"]:
+        games = sorted(g for g in regular if g.rsplit("-", 1)[0] == mid)
+        high = ko[games[0]].white
+        low = ko[games[0]].black
+        hp = sum(res[g].points(high) for g in games)
+        lp = sum(res[g].points(low) for g in games)
+        if hp == lp:
+            tied.add(mid)
+    assert {g.rsplit("-", 1)[0] for g in ko if g.endswith("-ARM")} == tied
+    assert all(ko[g].armageddon and ko[g].opening_index == 9 for g in ko if g.endswith("-ARM"))
+    # QF opening 5, SF 6, F 7 and 8
+    assert {ko[g].opening_index for g in regular if g.startswith("QF")} == {5}
+    assert {ko[g].opening_index for g in regular if g.startswith("SF")} == {6}
+    assert [ko[f"F-G{g}"].opening_index for g in range(1, 5)] == [7, 7, 8, 8]
+
+    # the champion is the Final's winner, worked out here from the raw results
+    fgames = [res[f"F-G{g}"] for g in range(1, 5)]
+    high, low = ko["F-G1"].white, ko["F-G1"].black
+    hp, lp = sum(g.points(high) for g in fgames), sum(g.points(low) for g in fgames)
+    if hp != lp:
+        expect = high if hp > lp else low
+    else:
+        arm = res["F-ARM"]
+        expect = arm.white if arm.result == "1-0" else arm.black
+    assert t.champion() == expect
+    assert t.current() == (Stage.FINAL, 3)
+    assert t.advance() == []
+
+
+def test_same_seed_and_results_give_identical_event_logs_and_champion(tmp_path):
+    store1, t1, log1 = run_to_champion(tmp_path, "one")
+    store2, t2, log2 = run_to_champion(tmp_path, "two")
+    assert log1 == log2 and len(log1) >= 56 + 16
+    assert t1.champion() == t2.champion()
+    assert [r.team_id for r in t1.standings()] == [r.team_id for r in t2.standings()]
+
+
+def test_a_different_seed_changes_the_draw_and_so_the_event_log(tmp_path):
+    _, _, log1 = run_to_champion(tmp_path, "one", seed=1)
+    _, _, log2 = run_to_champion(tmp_path, "two", seed=2)
+    assert log1[0][:3] != log2[0][:3] or log1 != log2
+
+
+def test_resume_mid_run_gives_the_same_tournament_as_an_uninterrupted_one(tmp_path):
+    ref_store, ref_t, ref_log = run_to_champion(tmp_path, "ref")
+    store = Store(tmp_path / "interrupted")
+    t = Tournament(store, make_cfg(4))
+    t.register(FIFTEEN)
+    t.advance()
+    for s in queued(store)[:5]:
+        finish(store, t, s, scripted(s))
+    store.close()                                   # "kill" the runner mid round 1
+    store = Store(tmp_path / "interrupted")         # restart: fresh handles everywhere
+    t = Tournament(store, make_cfg(4))
+    assert t.advance() == []
+    log = []
+    for _ in range(40):
+        if t.phase() == "done":
+            break
+        t.advance()
+        for s in queued(store):
+            res = finish(store, t, s, scripted(s))
+    assert t.champion() == ref_t.champion()
+    assert [r.team_id for r in t.standings()] == [r.team_id for r in ref_t.standings()]
+    assert {r.game_id: r.result for r in store.results()} == \
+        {r.game_id: r.result for r in ref_store.results()}
+
+
+def test_a_forced_rerun_reopens_a_match_and_its_old_armageddon_is_ignored_until_needed_again(tmp_path):
+    store, t, _ = to_knockout(tmp_path, EIGHT, team_wins(HI))
+
+    def qf(spec):
+        return DRAW if spec.match_id == "QF1" else team_wins(HI)(spec)
+
+    play_all(store, t, qf)
+    arm = t.advance()[0]
+    finish(store, t, arm, "1-0")                             # h (White) wins the Armageddon
+    assert match(t, "QF1").winner == "h"
+    t.rerun("QF1-G1", force=True)
+    assert match(t, "QF1").winner is None                    # one regular game missing
+    finish(store, t, queued(store)[0], DRAW)                 # same result again: 1-1 once more
+    assert match(t, "QF1").winner == "h"                     # the recorded Armageddon counts again
+
+
+def test_forfeit_wins_are_not_wins_over_the_board(tmp_path):
+    store, t = make(tmp_path, ["a", "b", "c", "d"], swiss_rounds=2)
+    t.advance()
+    t.disqualify("a", "x")                                   # c wins S1-B1 by forfeit
+    play_all(store, t, team_wins({"b"}))                     # b beats d twice over the board
+    ents = {(e.team_id): e for e in t.round_entries()}
+    assert ents["c"] == RoundEntry("c", 1, "a", 2.0, False, 0)
+    assert ents["b"] == RoundEntry("b", 1, "d", 2.0, True, 2)
+
+
+def test_tournament_forfeit_result_looks_up_the_colours(tmp_path):
+    store, t = make(tmp_path, ["a", "b"])
+    t.advance()
+    r = t.forfeit_result("S1-B1-G2", "a", "why")
+    assert (r.white, r.black, r.result, r.termination, r.detail) == (
+        "b", "a", "0-1", Termination.FORFEIT, "why")
+    with pytest.raises(TournamentError):
+        t.forfeit_result("S1-B1-G2", "zz")
+    with pytest.raises(TournamentError):
+        t.forfeit_result("nope", "a")

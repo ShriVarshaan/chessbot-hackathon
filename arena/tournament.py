@@ -38,7 +38,6 @@ class TournamentError(Exception):
 _TEAM_ID = re.compile(r"^[a-z0-9-]{1,32}$")
 _KO_ROUND = {Stage.QF: 1, Stage.SF: 2, Stage.FINAL: 3}
 _KO_STAGES = (Stage.QF, Stage.SF, Stage.FINAL)
-_PHASES = ("setup", "swiss", "knockout", "done")
 
 
 # ---------------------------------------------------------------- forfeit helpers
@@ -288,6 +287,18 @@ class Tournament:
             if s.game_id == game_id:
                 return st
         raise TournamentError(f"unknown game {game_id}")
+
+    def forfeit_result(self, game_id: str, winner: str, reason: str = "") -> GameResult:
+        """`forfeit_result(game_id, winner)` for a game already in the store (looks up the
+        colours). The scheduler records it with `forfeit_pgn(result)` and then `on_result`."""
+        try:
+            spec = self.store.game(game_id)
+        except StoreError as e:
+            raise TournamentError(str(e)) from e
+        try:
+            return forfeit_result(game_id, winner, spec.white, spec.black, reason)
+        except ValueError as e:
+            raise TournamentError(str(e)) from e
 
     def on_result(self, result: GameResult) -> None:
         with self._lock:

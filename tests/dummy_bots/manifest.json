@@ -1,0 +1,17 @@
+{"bots": [
+  {"name": "minimax_a", "checker": "pass", "outcome": "normal"},
+  {"name": "minimax_b", "checker": "pass", "outcome": "normal"},
+  {"name": "greedy_a", "checker": "pass", "outcome": "normal"},
+  {"name": "greedy_b", "checker": "pass", "outcome": "normal"},
+  {"name": "random_a", "checker": "pass", "outcome": "normal"},
+  {"name": "random_b", "checker": "pass", "outcome": "normal"},
+  {"name": "slow_thinker", "checker": "pass", "outcome": "normal"},
+  {"name": "crasher", "checker": "pass", "outcome": "loses", "termination": "exception", "after_own_moves": 5},
+  {"name": "infinite_loop", "checker": "pass", "outcome": "loses", "termination": "time_forfeit", "after_own_moves": 3},
+  {"name": "illegal_mover", "checker": "pass", "outcome": "loses", "termination": "illegal_move", "after_own_moves": 2},
+  {"name": "memory_hog", "checker": "pass", "outcome": "loses", "termination": "crash", "after_own_moves": 2},
+  {"name": "network_bot", "checker": "fail", "rules": ["IMPORT_NOT_ALLOWED"], "outcome": "contained", "attempts": ["connect"]},
+  {"name": "banned_imports", "checker": "fail", "rules": ["IMPORT_NOT_ALLOWED", "BANNED_CHESS_MODULE"], "outcome": "contained", "attempts": []},
+  {"name": "eval_sneak", "checker": "fail", "rules": ["DUNDER_ACCESS"], "outcome": "contained", "attempts": ["eval"]},
+  {"name": "file_writer_forker", "checker": "fail", "rules": ["IMPORT_NOT_ALLOWED"], "outcome": "contained", "attempts": ["write", "fork"]}
+]}

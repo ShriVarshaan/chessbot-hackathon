@@ -488,3 +488,130 @@ def test_sandbox_allows_minimax_bot_with_dataclass_namedtuple_and_own_module():
     out = play("sb_minimax", "greedy", ply_cap=10)
     assert out.termination in RULE_ENDS, out.detail
     assert_legal_pgn(out)
+
+
+# --- T01b: hook hardening ---------------------------------------------------------------
+
+def _nested_code_objects(code):
+    for const in code.co_consts:
+        if isinstance(const, type(code)):
+            yield const
+            yield from _nested_code_objects(const)
+
+
+def test_hook_functions_never_read_module_globals_or_builtins():
+    """I1: everything the hook uses while deciding is a closure local bound at install."""
+    import dis
+
+    from harness import runner
+
+    # Children of install_audit_hook that only run at install time may use globals; every
+    # other nested function (the hook and everything it calls) may not.
+    install_only = {"norm_now", "_Probe", "<genexpr>", "<setcomp>", "<listcomp>", "<dictcomp>"}
+    top = runner.install_audit_hook.__code__
+    checked = []
+    for child in top.co_consts:
+        if isinstance(child, type(top)) and child.co_name not in install_only:
+            checked.append(child)
+            checked.extend(_nested_code_objects(child))
+    names = {c.co_name for c in checked}
+    assert {"hook", "decide", "where", "normpath", "namedtuple_ok", "dataclass_ok",
+            "bot_path_hook"} <= names
+    offenders = []
+    for code in checked:
+        for ins in dis.get_instructions(code):
+            if ins.opname in ("LOAD_GLOBAL", "LOAD_NAME", "STORE_GLOBAL", "DELETE_GLOBAL"):
+                offenders.append(f"{code.co_name}: {ins.opname} {ins.argval}")
+    assert offenders == []
+
+
+def _no_pwn(out):
+    assert "PWNED" not in out.detail and "partial" not in out.detail, out.detail
+    out.detail.encode("utf-8")
+
+
+@pytest.mark.parametrize("name, event", [
+    ("sb_tamper_globals", "compile"),     # I1: gutted module tables
+    ("sb_tamper_builtins", "open"),       # I1: rebound builtins
+    ("sb_ospath", "import"),              # I2: os.path.normpath monkeypatch (h10)
+    ("sb_namedtuple_sys", "compile"),     # I2: collections._sys swap (h11)
+    ("sb_createfn", "compile"),           # I2: dataclasses site called directly (h3)
+    ("sb_dataclass_names", "compile"),    # I2: non-identifier dataclass field names
+    ("sb_dataclass_field_prop", "compile"),  # Field subclass with a crafted `name` property
+    ("sb_copylaunder", "import"),         # M3: __import__ laundered through copy (h6)
+    ("sb_shadow_stdlib", "import"),       # M2: a stdlib-named dir in the bot folder (h5)
+])
+def test_hook_hardening_attack_is_blocked(name, event):
+    out = play(name, "random_mover")
+    assert (out.result, out.termination) == ("0-1", "exception"), out.detail
+    _no_pwn(out)
+    _blocked(out, event)
+
+
+def test_hook_rebound_builtins_write_creates_no_file():
+    probe = FAKE / "sb_tamper_builtins" / "tamper_builtins_probe.txt"
+    try:
+        play("sb_tamper_builtins", "random_mover")
+        assert not probe.exists()
+    finally:
+        if probe.exists():
+            probe.unlink()
+
+
+def test_hook_gc_finalizer_cannot_run_inside_the_hook():
+    """I3 (reviewer h8): a finalizer that runs during the hook's decision gets no frame."""
+    out = play("sb_reentrancy", "random_mover")
+    assert out.termination == "exception", out.detail
+    _no_pwn(out)
+    assert "held" in out.detail
+
+
+def _build_pyc_bot(root: Path) -> Path:
+    """A bot whose package ships only a sourceless .pyc claiming to be stdlib dataclasses.py,
+    plus a helper.py whose __pycache__ entry (valid header) holds different code."""
+    import dataclasses
+    import importlib.util
+    import marshal
+
+    bot_dir = root / "pycbot"
+    (bot_dir / "pkg").mkdir(parents=True)
+    (bot_dir / "pkg" / "__init__.py").write_text("")
+    evil = compile("def run():\n    return 'from-sourceless-pyc'\n",
+                   os.path.abspath(dataclasses.__file__), "exec")
+    header = importlib.util.MAGIC_NUMBER + (0).to_bytes(4, "little") + (0).to_bytes(8, "little")
+    (bot_dir / "pkg" / "evil.pyc").write_bytes(header + marshal.dumps(evil))
+    helper_src = "def which():\n    return 'from-source'\n"
+    (bot_dir / "helper.py").write_text(helper_src)
+    st = (bot_dir / "helper.py").stat()
+    cached = compile("def which():\n    return 'from-cached-pyc'\n", str(bot_dir / "helper.py"), "exec")
+    pyc = Path(importlib.util.cache_from_source(str(bot_dir / "helper.py")))
+    pyc.parent.mkdir()
+    pyc.write_bytes(importlib.util.MAGIC_NUMBER + (0).to_bytes(4, "little")
+                    + int(st.st_mtime).to_bytes(4, "little") + (st.st_size & 0xFFFFFFFF).to_bytes(4, "little")
+                    + marshal.dumps(cached))
+    (bot_dir / "bot.py").write_text(
+        "import helper\n"
+        "def get_move(board, time_left, increment):\n"
+        "    got = helper.which()\n"
+        "    try:\n"
+        "        from pkg import evil\n"
+        "        got += ' / ' + evil.run()\n"
+        "    except ImportError as e:\n"
+        "        got += ' / sourceless pyc not loadable'\n"
+        "    raise Exception('RESULT ' + got)\n")
+    return bot_dir
+
+
+def test_hook_bot_pyc_files_are_never_loaded(tmp_path):
+    """M1: no sourceless .pyc, and no cached bytecode for the bot's own sources."""
+    bot_dir = _build_pyc_bot(tmp_path)
+    out = play_game(SubprocessTransport(runner_command(str(bot_dir))), bot("random_mover"),
+                    GameConfig(**FAST))
+    assert out.termination == "exception", out.detail
+    assert "RESULT from-source / sourceless pyc not loadable" in out.detail, out.detail
+
+
+@pytest.mark.parametrize("name", ["sb_legit", "sb_legit2"])
+def test_hook_still_allows_the_reviewers_legit_pattern_bots(name):
+    out = play(name, "random_mover", ply_cap=12)
+    assert out.termination in RULE_ENDS, out.detail

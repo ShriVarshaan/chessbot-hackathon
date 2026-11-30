@@ -461,3 +461,43 @@ def test_sandbox_allows_legit_bots_in_child_mode_under_isolated_python(name):
                                  "--require-nondumpable"])
     out = play_game(white, sup("greedy"), GameConfig(**{**FAST, "ply_cap": 10}))
     assert out.termination in RULE_ENDS, out.detail
+
+
+# --- T01b: hardened audit hook in child mode ------------------------------------------------
+
+@pytest.mark.parametrize("name, event", [
+    ("sb_tamper_globals", "compile"),
+    ("sb_tamper_builtins", "open"),
+    ("sb_ospath", "import"),
+    ("sb_namedtuple_sys", "compile"),
+    ("sb_createfn", "compile"),
+    ("sb_dataclass_field_prop", "compile"),
+    ("sb_copylaunder", "import"),
+    ("sb_shadow_stdlib", "import"),
+])
+def test_hardened_hook_blocks_in_child_mode(name, event):
+    probe = FAKE / "sb_tamper_builtins" / "tamper_builtins_probe.txt"
+    try:
+        out = play_game(sup(name), sup("random_mover"), GameConfig(**FAST))
+        assert (out.result, out.termination) == ("0-1", "exception"), out.detail
+        assert "PWNED" not in out.detail, out.detail
+        assert f"blocked by arena sandbox: {event}" in out.detail, out.detail
+        assert not probe.exists()
+    finally:
+        if probe.exists():
+            probe.unlink()
+
+
+def test_hardened_hook_gc_finalizer_gets_nothing_in_child_mode():
+    out = play_game(sup("sb_reentrancy"), sup("random_mover"), GameConfig(**FAST))
+    assert out.termination == "exception", out.detail
+    assert "PWNED" not in out.detail and "partial" not in out.detail
+    assert "held" in out.detail
+
+
+@pytest.mark.parametrize("name", ["sb_legit", "sb_legit2"])
+def test_hardened_hook_allows_legit_bots_in_child_mode_under_isolated_python(name):
+    white = SubprocessTransport([sys.executable, "-I", str(SUPERVISOR), "--bot", str(FAKE / name),
+                                 "--require-nondumpable"])
+    out = play_game(white, sup("random_mover"), GameConfig(**{**FAST, "ply_cap": 12}))
+    assert out.termination in RULE_ENDS, out.detail

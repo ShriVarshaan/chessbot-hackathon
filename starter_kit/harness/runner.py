@@ -21,6 +21,7 @@ if __name__ == "__main__":
         del sys.path[0]
     sys.dont_write_bytecode = True
 
+import importlib.machinery  # noqa: E402
 import importlib.util  # noqa: E402
 import io  # noqa: E402
 import linecache  # noqa: E402
@@ -53,16 +54,51 @@ def _tail(text: str) -> str:
 
 
 # ---------------------------------------------------------------------------------------------
-# Runtime audit hook (PEP 578): a second layer behind the static checker (harness/rules.py).
+# Runtime audit hook (PEP 578): a TRIPWIRE behind the static checker (harness/rules.py).
 #
 # Installed right before bot.py is imported; CPython offers no way to remove it. It is NOT the
-# security boundary (the container is), but it stops whole classes of tricks that a static
-# checker can't see: code from strings, frame walking, process/thread/socket creation,
-# writes, ctypes. A blocked event raises RuntimeError("blocked by arena sandbox: <event>").
+# security boundary. It stops the tricks a static checker can't see in ordinary bot code: code
+# from strings, frame walking, process/thread/socket creation, writes, ctypes, non-allowlisted
+# imports. A blocked event raises RuntimeError("blocked by arena sandbox: <event>").
 #
-# The hook is a closure over immutable, precomputed data plus one re-entrancy flag. Nothing
-# reachable from module globals references it; frames and gc (the ways to reach it) are
-# blocked for bot code.
+# What it can NOT stop (known residuals, deliberately not chased further):
+#   - A bot that defeats the static checker can reach any stdlib module via the import
+#     machinery without an import event (importlib, `_bootstrap`), and can reach native code
+#     in-process; only the container (no network, read-only, pids-limit 2, cap-drop,
+#     non-root, 512 MB) confines it.
+#   - F4: library code exec'd outside the genuine import machinery (e.g. a real stdlib file's
+#     exact bytes compiled and exec'd into a bot namespace) gets library identity; it is a
+#     known, deliberately unfixed gap. Only its effects that raise audit events are judged.
+#   - Library callbacks can still launder calls to bot-chosen callables (e.g. a __reduce__
+#     result called by copy); imports laundered that way are judged as the bot's (M3), and
+#     every other capability still has to pass its own event.
+#   - CPython raises no event for some primitives (e.g. _posixsubprocess.fork_exec,
+#     os.memfd_create, os.write to any fd); pids-limit and the read-only container cover them.
+#
+# How it is built (T01b):
+#   I1  Nothing mutable is read while deciding. install_audit_hook copies every table into
+#       immutable closure locals and aliases every builtin it uses; the nested functions contain
+#       no LOAD_GLOBAL at all (a unit test disassembles them). Rebinding module globals,
+#       builtins, os.path, sys._getframe, gc.* ... after install changes nothing.
+#   I2  No Python-level stdlib calls while deciding: paths go through a string-only normaliser
+#       written here; roots are precomputed. The trusted string-compile sites are pinned:
+#       namedtuple must match its exact template; dataclasses must be running
+#       dataclasses._process_class of the genuine module (F1: f_globals identity, and every
+#       dataclasses global, class dict and builtin unchanged since install), with only exact
+#       dataclasses.Field objects whose stored names are identifiers.
+#   I3  No privileged window: the hook finds its caller through a traceback it raises itself,
+#       and the one nested event that access causes is matched by object identity (a one-shot
+#       token nobody else can hold). Every other nested event (a GC finalizer, a signal
+#       handler) is judged like any other event. gc is disabled while deciding; any change of
+#       that state fails closed.
+#   M1  Bot modules load from .py source only (no sourceless .pyc, no cached bytecode), and
+#       marshal.loads is allowed only for the stdlib SourceFileLoader reading a library
+#       source's own __pycache__/<stem>.<cache_tag>.pyc (F2).
+#   M2  bot_modules lists only names that really resolve into the bot folder.
+#   M3  Library code may import its dependencies only with an `import` statement, so a bot
+#       callable smuggled into a library callback (copy's __reduce__ -> __import__) is judged
+#       as bot code. The one exception is the codec registry: encodings.search_function
+#       importing a module of the stdlib encodings package (F3).
 # ---------------------------------------------------------------------------------------------
 
 # TODO(T05): import this from harness/rules.py once it is merged, so both layers share one list.
@@ -99,21 +135,19 @@ _BLOCKED_PREFIXES = (
     "sqlite3.", "os.exec", "os.spawn", "os.posix_spawn",
 )
 # Events that need a decision (everything else passes untouched, which keeps the hook cheap).
-_R_IMPORT, _R_COMPILE, _R_EXEC, _R_OPEN, _R_FRAME, _R_GETATTR, _R_SETATTR, _R_MARSHAL = range(8)
+_R_IMPORT, _R_COMPILE, _R_EXEC, _R_OPEN, _R_FRAME, _R_GETATTR, _R_SETATTR, _R_MARSHAL, \
+    _R_NEWCODE = range(9)
 _RULES = {
     "import": _R_IMPORT, "compile": _R_COMPILE, "exec": _R_EXEC, "open": _R_OPEN,
     "sys._getframe": _R_FRAME, "object.__getattr__": _R_GETATTR,
     "object.__setattr__": _R_SETATTR, "object.__delattr__": _R_SETATTR,
     "marshal.loads": _R_MARSHAL, "marshal.load": _R_MARSHAL,
-    # code.replace()/types.FunctionType: the stdlib uses them (types.coroutine, annotationlib)
-    "code.__new__": _R_SETATTR, "function.__new__": _R_SETATTR,
+    "code.__new__": _R_NEWCODE, "function.__new__": _R_NEWCODE,
 }
 # Audited attributes that hand out frames: only the runner's own traceback formatting may read
 # them. Every other audited attribute (__code__, __defaults__, gi_code, ...) is fine for library
 # code (inspect, annotationlib, dataclasses) but not for bot code.
 _FRAME_ATTRS = frozenset({"tb_frame", "gi_frame", "cr_frame", "ag_frame", "f_back", "f_code"})
-# Events the hook itself raises while deciding (frame lookups, reading a source file).
-_NESTED_OK = frozenset({"sys._getframe", "object.__getattr__", "open"})
 
 _BOT, _RUNNER, _HARNESS, _LIB, _OTHER = range(5)
 
@@ -134,202 +168,477 @@ def _lib_roots() -> tuple:
         pass
     roots.append(os.path.dirname(os.path.dirname(os.path.abspath(chess.__file__))))
     roots.append(os.path.dirname(os.path.abspath(os.__file__)))
-    return tuple(sorted({os.path.normcase(os.path.abspath(r)) for r in roots if r}))
+    return tuple(os.path.abspath(r) for r in roots if r)
+
+
+class _SourceOnlyLoader(importlib.machinery.SourceFileLoader):
+    """Loads bot modules from their .py source only: never from cached bytecode (M1)."""
+
+    def path_stats(self, path):
+        raise OSError("bytecode caching is disabled for bot modules")
 
 
 def install_audit_hook(bot_dir: str) -> None:
-    """Install the sandbox hook. Call once, right before importing the bot."""
+    """Sandbox the rest of this process. Call once, right before importing the bot.
+
+    `bot_dir` should already be on sys.path (at the end), so that bot module names can be
+    resolved the way `import` will resolve them.
+    """
+    import dataclasses
+    import dis
+    import gc
+    import io as _io
     import sysconfig
+    from types import CodeType, FrameType, MappingProxyType
 
     # Writes are blocked from here on, and importlib only tolerates OSError when caching
     # bytecode, so never let it try (a blocked os.mkdir would fail the import instead).
     sys.dont_write_bytecode = True
 
-    norm = os.path.normcase
-    absp = os.path.abspath
-    sep = os.sep
-    getframe = sys._getframe
-    code_type = type(install_audit_hook.__code__)
+    # ---- builtins and C functions, bound once (I1) ----------------------------------------
+    _type, _str, _bytes, _tuple, _dict, _len = type, str, bytes, tuple, dict, len
+    _RuntimeError, _ValueError, _Exception = RuntimeError, ValueError, Exception
+    _ImportError, int_type = ImportError, int
+    _open = _io.open
+    gc_disable, gc_enable, gc_isenabled = gc.disable, gc.enable, gc.isenabled
+    frame_type, code_type = FrameType, CodeType
+    source_file_loader = importlib.machinery.SourceFileLoader
+    field_type = dataclasses.Field                    # the original class, not a later rebinding
+    field_name_slot = dataclasses.Field.__dict__["name"]   # its slot descriptor: reads no bot code
+    # F1: the dataclasses compile site is trusted only while it runs the genuine module, and
+    # only while nothing that feeds its source generation has been swapped: every module
+    # global, every class dict of a class it defines (e.g. _FuncBuilder), every builtin.
+    import builtins as _builtins
+    missing = object()
+    dc_globals = dataclasses.__dict__
+    dc_get = dc_globals.get
+    dc_snapshot = _tuple(dc_globals.items())
+    dc_class_snapshots = _tuple(
+        (value.__dict__.get, _tuple(value.__dict__.items()))
+        for value in dc_globals.values()
+        if isinstance(value, type) and value.__module__ == "dataclasses")
+    builtins_get = _builtins.__dict__.get
+    builtins_snapshot = _tuple(_builtins.__dict__.items())
+    cache_tag = sys.implementation.cache_tag
+    cache_tag = cache_tag.lower() if os.name == "nt" else cache_tag
+    import_name_op = dis.opmap["IMPORT_NAME"]
+    windows = os.name == "nt"
+    sep = "\\" if windows else "/"
 
-    bot_root = norm(absp(bot_dir))
-    harness_root = norm(_HERE)
-    runner_file = norm(absp(__file__))
-    lib_roots = _lib_roots()
-    std = norm(absp(sysconfig.get_paths()["stdlib"]))
-    importlib_dir = os.path.join(std, "importlib")
-    bootstrap_external = os.path.join(importlib_dir, "_bootstrap_external.py")
-    # The only places allowed to compile/exec code from strings: code generated from validated
-    # identifiers (namedtuple, dataclasses), or compile-only (ast.parse, and ForwardRef, which
-    # compiles its string eagerly; *evaluating* a ForwardRef is an exec and stays blocked).
-    namedtuple_site = (os.path.join(std, "collections", "__init__.py"), "namedtuple")
-    dataclass_sites = {(os.path.join(std, "dataclasses.py"), "_create_fn"),
-                       (os.path.join(std, "dataclasses.py"), "add_fns_to_class")}
-    exec_sites = frozenset({namedtuple_site, *dataclass_sites})
-    compile_sites = frozenset({
-        *exec_sites,
-        (os.path.join(std, "typing.py"), "__init__"),                    # 3.12 ForwardRef
-        (os.path.join(std, "annotationlib.py"), "__forward_code__"),     # 3.14 ForwardRef
-        (os.path.join(std, "ast.py"), "parse"),
+    def normpath(path):
+        """Absolute, normalised (and case-folded on Windows) path, or None. Pure string work:
+        relative paths and paths climbing above their root are rejected."""
+        if _type(path) is not _str or not path:
+            return None
+        if windows:
+            path = path.replace("/", "\\")
+            if path.startswith("\\\\"):
+                head, rest = "\\\\", path[2:]
+            elif _len(path) >= 3 and path[1] == ":" and path[2] == "\\":
+                head, rest = path[:3], path[3:]
+            else:
+                return None
+            parts = rest.split("\\")
+        else:
+            if not path.startswith("/"):
+                return None
+            head, parts = "/", path[1:].split("/")
+        out = []
+        for part in parts:
+            if part == "" or part == ".":
+                continue
+            if part == "..":
+                if not out:
+                    return None
+                out.pop()
+                continue
+            out.append(part)
+        result = head + sep.join(out)
+        return result.lower() if windows else result
+
+    # ---- roots and sites, precomputed (I2) --------------------------------------------------
+    def norm_now(path):   # install time only
+        return normpath(os.path.abspath(path))
+
+    bot_root = norm_now(bot_dir)
+    harness_root = norm_now(_HERE)
+    runner_file = norm_now(__file__)
+    lib_roots = _tuple(sorted({r for r in (norm_now(p) for p in _lib_roots()) if r}))
+    std = norm_now(sysconfig.get_paths()["stdlib"])
+    bot_prefix = bot_root + sep
+    harness_prefix = harness_root + sep
+    lib_prefixes = _tuple(r + sep for r in lib_roots)
+    importlib_prefix = std + sep + "importlib" + sep
+    bootstrap_external = importlib_prefix + "_bootstrap_external.py"
+    dataclasses_file = std + sep + "dataclasses.py"
+    encodings_prefix = std + sep + "encodings" + sep
+    encodings_search = (encodings_prefix + "__init__.py", "search_function")
+    namedtuple_site = (std + sep + "collections" + sep + "__init__.py", "namedtuple")
+    dataclass_sites = frozenset({(dataclasses_file, "_create_fn"),            # 3.12
+                                 (dataclasses_file, "add_fns_to_class")})     # 3.13+
+    compile_only_sites = frozenset({
+        (std + sep + "typing.py", "__init__"),                    # 3.12 ForwardRef: compile only
+        (std + sep + "annotationlib.py", "__forward_code__"),     # 3.14 ForwardRef: compile only
+        (std + sep + "ast.py", "parse"),
     })
-    try:
-        bot_modules = frozenset(
-            name[:-3] if name.endswith(".py") else name
-            for name in os.listdir(bot_dir)
-            if name.endswith(".py") or os.path.isdir(os.path.join(bot_dir, name)))
-    except OSError:
-        bot_modules = frozenset()
+    # code.replace()/types.FunctionType are used by these stdlib functions only.
+    newcode_sites = frozenset({
+        (std + sep + "types.py", "coroutine"),
+        (std + sep + "annotationlib.py", "call_annotate_function"),
+    })
+    always_blocked = frozenset(_ALWAYS_BLOCKED)
+    blocked_prefixes = _tuple(_BLOCKED_PREFIXES)
+    rules_get = MappingProxyType(_dict(_RULES)).get
+    frame_attrs = frozenset(_FRAME_ATTRS)
+    allowlist = frozenset(BOT_IMPORT_ALLOWLIST)
+    submodule_prefixes = _tuple(sorted(n + "." for n in _SUBMODULES_TOO))
     write_flags = (os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_TRUNC
                    | getattr(os, "O_EXCL", 0))
+    blocked = SANDBOX_BLOCKED
+    r_import, r_compile, r_exec, r_open = _R_IMPORT, _R_COMPILE, _R_EXEC, _R_OPEN
+    r_frame, r_getattr, r_setattr, r_marshal, r_newcode = (
+        _R_FRAME, _R_GETATTR, _R_SETATTR, _R_MARSHAL, _R_NEWCODE)
+    k_bot, k_runner, k_harness, k_lib, k_other = _BOT, _RUNNER, _HARNESS, _LIB, _OTHER
+    trusted_callers = frozenset({_LIB, _HARNESS, _RUNNER})
 
-    def under(path: str, root: str) -> bool:
-        return path == root or path.startswith(root + sep)
+    # ---- bot folder: source-only finder (M1) and real bot module names (M2) ---------------
+    source_only_hook = importlib.machinery.FileFinder.path_hook((_SourceOnlyLoader, [".py"]))
 
-    def where(frame) -> int:
+    def bot_path_hook(path):
+        # Pure string work too: monkeypatching os.path must not steer bot paths elsewhere
+        # (if it did, the marshal rule still refuses any bot bytecode).
+        p = normpath(path)
+        if p is not None and (p == bot_root or p.startswith(bot_prefix)):
+            return source_only_hook(path)
+        raise _ImportError("not the bot folder")
+
+    sys.path_hooks.insert(0, bot_path_hook)
+    for key in list(sys.path_importer_cache):
+        p = normpath(os.path.abspath(key)) if key else None
+        if p is not None and (p == bot_root or p.startswith(bot_prefix)):
+            del sys.path_importer_cache[key]
+
+    names = set()
+    try:
+        for entry in os.listdir(bot_dir):
+            stem = entry[:-3] if entry.endswith(".py") else entry
+            if stem.isidentifier():
+                names.add(stem)
+    except OSError:
+        pass
+    found = set()
+    for name in names:
+        try:
+            spec = importlib.util.find_spec(name)
+        except (ImportError, ValueError, AttributeError):
+            continue
+        if spec is None:
+            continue
+        places = [spec.origin] if spec.origin else list(spec.submodule_search_locations or ())
+        if places and all((normpath(os.path.abspath(p)) or "").startswith(bot_prefix)
+                          for p in places if isinstance(p, str)):
+            found.add(name)
+    bot_modules = frozenset(found)
+
+    # ---- decision helpers (closure locals only from here on) -------------------------------
+    def where(frame):
         if frame is None:
-            return _OTHER
+            return k_other
         fn = frame.f_code.co_filename
-        if type(fn) is not str:
-            return _OTHER
+        if _type(fn) is not _str:
+            return k_other
         if fn.startswith("<frozen "):
-            return _LIB
-        if fn.startswith("<"):
-            return _OTHER
-        path = norm(absp(fn))
-        if path == runner_file:
-            return _RUNNER
-        if under(path, bot_root):
-            return _BOT
-        if under(path, harness_root):
-            return _HARNESS
-        for root in lib_roots:
-            if under(path, root):
-                return _LIB
-        return _OTHER
+            return k_lib
+        p = normpath(fn)
+        if p is None:
+            return k_other
+        if p == runner_file:
+            return k_runner
+        if p.startswith(bot_prefix):
+            return k_bot
+        if p.startswith(harness_prefix):
+            return k_harness
+        if p.startswith(lib_prefixes):
+            return k_lib
+        return k_other
 
     def site_of(frame):
         if frame is None:
             return None
         code = frame.f_code
-        fn = code.co_filename
-        if type(fn) is not str or fn.startswith("<"):
-            return (fn, code.co_name)
-        return (norm(absp(fn)), code.co_name)
+        p = normpath(code.co_filename)
+        return (p, code.co_name) if p is not None else None
 
-    def is_import_machinery(frame) -> bool:
+    def is_import_machinery(frame):
         fn = frame.f_code.co_filename
-        if type(fn) is not str:
+        if _type(fn) is not _str:
             return False
         if fn.startswith("<frozen importlib"):
             return True
-        return not fn.startswith("<") and under(norm(absp(fn)), importlib_dir)
+        p = normpath(fn)
+        return p is not None and p.startswith(importlib_prefix)
 
-    def real_source_file(filename) -> str | None:
-        if type(filename) is not str or not filename.endswith(".py"):
+    def real_source(filename):
+        p = normpath(filename)
+        if p is None or not p.endswith(".py"):
             return None
-        path = norm(absp(filename))
-        for root in (bot_root, harness_root, *lib_roots):
-            if under(path, root):
-                return path
+        if p.startswith(bot_prefix) or p.startswith(harness_prefix) or p.startswith(lib_prefixes):
+            return p
         return None
 
-    def allowed_name(name: str) -> bool:
-        if name in BOT_IMPORT_ALLOWLIST:
-            return True
-        return any(name.startswith(root + ".") for root in _SUBMODULES_TOO)
-
-    def decide(rule: int, args: tuple, caller) -> bool:
-        if rule == _R_OPEN:
-            if len(args) < 3:
-                return False
-            mode, flags = args[1], args[2]
-            if type(mode) is str:
-                return not any(c in mode for c in "wax+")
-            if mode is None and type(flags) is int:
-                return not flags & write_flags
+    def open_ok(args):
+        if _len(args) < 3:
             return False
-        if rule == _R_IMPORT:
+        mode, flags = args[1], args[2]
+        if _type(mode) is _str:
+            return not ("w" in mode or "a" in mode or "x" in mode or "+" in mode)
+        if mode is None and _type(flags) is int_type:
+            return not flags & write_flags
+        return False
+
+    def allowed_name(name):
+        return name in allowlist or name.startswith(submodule_prefixes)
+
+    def namedtuple_ok(source):
+        # The one shape collections.namedtuple compiles:
+        #   lambda _cls, a, b: _tuple_new(_cls, (a, b))     (one field: "a," / zero: "")
+        if _type(source) is _bytes:
+            try:
+                source = source.decode("utf-8")
+            except _ValueError:
+                return False
+        if _type(source) is not _str:
+            return False
+        pre, mid, end = "lambda _cls, ", ": _tuple_new(_cls, (", "))"
+        if not (source.startswith(pre) and source.endswith(end)):
+            return False
+        body = source[_len(pre):_len(source) - _len(end)]
+        i = body.find(mid)
+        if i < 0:
+            return False
+        first, second = body[:i], body[i + _len(mid):]
+        if first != second:
+            return False
+        if first == "":
+            return True
+        single = first.endswith(",")
+        parts = (first[:-1] if single else first).split(", ")
+        if single and _len(parts) != 1:
+            return False
+        for part in parts:
+            if not part.isidentifier():
+                return False
+        return True
+
+    def dataclasses_untouched():
+        for key, value in dc_snapshot:
+            if dc_get(key, missing) is not value:
+                return False
+        for get, items in dc_class_snapshots:
+            for key, value in items:
+                if get(key, missing) is not value:
+                    return False
+        for key, value in builtins_snapshot:
+            if builtins_get(key, missing) is not value:
+                return False
+        return True
+
+    def dataclass_ok(caller):
+        # The site must be running for dataclasses._process_class (not called directly), and
+        # every field it generates code from must be a plain dataclasses.Field (exactly that
+        # class: a subclass could compute `name`) whose slot-stored name is an identifier equal
+        # to its key. Those names are all that dataclasses interpolates into the source; the
+        # `fields` dict also holds every inherited field (from bases' __dataclass_fields__).
+        frame, depth = caller.f_back, 0
+        while frame is not None and depth < 4:
+            code = frame.f_code
+            if normpath(code.co_filename) != dataclasses_file:
+                return False
+            if code.co_name == "_process_class":
+                if frame.f_globals is not dc_globals:      # a re-exec'd copy of dataclasses.py
+                    return False
+                if not dataclasses_untouched():
+                    return False
+                fields = frame.f_locals.get("fields")
+                if _type(fields) is not _dict:
+                    return False
+                for key, field in fields.items():
+                    if _type(key) is not _str or not key.isidentifier():
+                        return False
+                    if _type(field) is not field_type:
+                        return False
+                    name = field_name_slot.__get__(field, field_type)
+                    if _type(name) is not _str or name != key:
+                        return False
+                return True
+            frame, depth = frame.f_back, depth + 1
+        return False
+
+    def decide(rule, args, caller):
+        if rule == r_import:
             name = args[0] if args else None
-            if type(name) is not str:
+            if _type(name) is not _str:
                 return False
             if allowed_name(name) or name.partition(".")[0] in bot_modules:
                 return True
             frame = caller
             while frame is not None and is_import_machinery(frame):
                 frame = frame.f_back
-            # Library code may import its own dependencies (e.g. chess.pgn -> asyncio);
-            # bot code (or code from strings) may not.
-            return where(frame) in (_LIB, _HARNESS, _RUNNER)
-        if rule == _R_COMPILE:
-            if site_of(caller) in compile_sites:
+            if where(frame) not in trusted_callers:
+                return False
+            # M3: library code imports its dependencies with an `import` statement. Anything
+            # else (a library function calling a callable it was handed, e.g. copy calling a
+            # bot's __reduce__ result __import__) is judged as the bot's own import.
+            code = frame.f_code.co_code
+            i = frame.f_lasti
+            if 0 <= i < _len(code) and code[i] == import_name_op:
                 return True
-            if len(args) < 2:
+            # F3: codec lookups only: the stdlib's encodings.search_function importing a module
+            # of the stdlib encodings package (an extension's filename must be in there too).
+            if name.startswith("encodings.") and site_of(frame) == encodings_search:
+                filename = args[1] if _len(args) > 1 else None
+                if filename is None:
+                    return True
+                p = normpath(filename)
+                return p is not None and p.startswith(encodings_prefix)
+            return False
+        if rule == r_compile:
+            site = site_of(caller)
+            if site in compile_only_sites:
+                return True
+            if site == namedtuple_site:
+                return namedtuple_ok(args[0] if args else None)
+            if site in dataclass_sites:
+                return dataclass_ok(caller)
+            if _len(args) < 2:
                 return False
-            source, path = args[0], real_source_file(args[1])
-            if path is None or type(source) not in (bytes, str):
+            source, path = args[0], real_source(args[1])
+            if path is None:
                 return False
-            # Importing a real file: the source must be that file's exact content.
-            if type(source) is str:
+            if _type(source) is _str:
                 source = source.encode("utf-8")
-            with open(path, "rb") as f:
+            elif _type(source) is not _bytes:
+                return False
+            # Compiling a real file: the source must be exactly that file's content.
+            with _open(args[1], "rb") as f:
                 return f.read() == source
-        if rule == _R_EXEC:
+        if rule == r_exec:
             code = args[0] if args else None
-            if type(code) is not code_type:
+            if _type(code) is not code_type:
                 return False
             fn = code.co_filename
-            if type(fn) is str and (fn.startswith("<frozen ") or real_source_file(fn)):
+            if _type(fn) is _str and (fn.startswith("<frozen ") or real_source(fn) is not None):
                 return True
-            return site_of(caller) in exec_sites
-        if rule == _R_FRAME:
-            return where(caller) == _RUNNER   # only the runner's own traceback formatting
-        if rule == _R_GETATTR:
-            name = args[1] if len(args) > 1 else None
-            if type(name) is not str or name in _FRAME_ATTRS:
-                return where(caller) == _RUNNER   # frames: tracebacks, generators, coroutines
-            return where(caller) in (_LIB, _HARNESS, _RUNNER)   # e.g. inspect, annotationlib
-        if rule == _R_SETATTR:
-            return where(caller) in (_LIB, _HARNESS, _RUNNER)
-        if rule == _R_MARSHAL:
-            if caller is None:
+            site = site_of(caller)
+            if site == namedtuple_site:
+                return True          # its source was matched against the template at compile
+            if site in dataclass_sites:
+                return dataclass_ok(caller)
+            return False
+        if rule == r_frame:
+            return where(caller) == k_runner   # only the runner's own traceback formatting
+        if rule == r_getattr:
+            name = args[1] if _len(args) > 1 else None
+            if _type(name) is not _str or name in frame_attrs:
+                return where(caller) == k_runner
+            return where(caller) in trusted_callers    # e.g. inspect, annotationlib
+        if rule == r_setattr:
+            return where(caller) in trusted_callers
+        if rule == r_newcode:
+            return site_of(caller) in newcode_sites
+        if rule == r_marshal:
+            # Only the stdlib's own SourceFileLoader reading a library module's cached bytecode.
+            if caller is None or caller.f_code.co_name != "_compile_bytecode":
                 return False
             fn = caller.f_code.co_filename
-            return type(fn) is str and (
-                fn.startswith("<frozen importlib._bootstrap_external")
-                or (not fn.startswith("<") and norm(absp(fn)) == bootstrap_external))
+            if not (fn == "<frozen importlib._bootstrap_external>"
+                    or normpath(fn) == bootstrap_external):
+                return False
+            loader_frame = caller.f_back
+            if loader_frame is None or loader_frame.f_code.co_qualname != "SourceLoader.get_code":
+                return False
+            local = loader_frame.f_locals
+            if _type(local.get("self")) is not source_file_loader:
+                return False
+            source_path = normpath(local.get("source_path"))
+            if source_path is None or not source_path.startswith(lib_prefixes):
+                return False
+            # F2: and the bytecode must come from that source's own __pycache__ entry
+            # (<dir>/__pycache__/<stem>.<cache_tag>[.opt-N].pyc), never from elsewhere.
+            cut = source_path.rfind(sep)
+            base = source_path[cut + 1:]
+            if not base.endswith(".py"):
+                return False
+            expected = (source_path[:cut] + sep + "__pycache__" + sep + base[:-3] + "."
+                        + cache_tag)
+            bytecode_path = normpath(local.get("bytecode_path"))
+            if bytecode_path is None or not bytecode_path.startswith(expected):
+                return False
+            rest = bytecode_path[_len(expected):]
+            return rest == ".pyc" or (rest.startswith(".opt-") and rest.endswith(".pyc")
+                                      and sep not in rest)
         return False
 
-    busy = False
+    # ---- the hook ---------------------------------------------------------------------------
+    class _Probe(_Exception):
+        pass
+
+    token = None   # the one traceback whose tb_frame read the hook itself is doing
 
     def hook(event, args):
-        nonlocal busy
-        if busy:   # an event raised while the hook itself is deciding
-            if type(event) is str and event in _NESTED_OK:
-                if event != "open" or decide(_R_OPEN, args, None):
-                    return
-            raise RuntimeError(f"{SANDBOX_BLOCKED}: nested event")
-        if type(event) is not str:
-            raise RuntimeError(f"{SANDBOX_BLOCKED}: non-str event")
-        if event in _ALWAYS_BLOCKED or event.startswith(_BLOCKED_PREFIXES):
-            raise RuntimeError(f"{SANDBOX_BLOCKED}: {event[:80]}")
-        rule = _RULES.get(event)
+        nonlocal token
+        if _type(event) is not _str:
+            raise _RuntimeError(blocked + ": non-str event")
+        if token is not None:
+            # Armed only around the hook's own `tb.tb_frame` read. The matching event is
+            # recognised by identity; anything else arriving now (a finalizer, a signal
+            # handler) fails closed.
+            mine = (event == "object.__getattr__" and _type(args) is _tuple and _len(args) == 2
+                    and args[0] is token)
+            token = None
+            if mine:
+                return
+            raise _RuntimeError(blocked + ": nested event")
+        if event in always_blocked or event.startswith(blocked_prefixes):
+            raise _RuntimeError(blocked + ": " + event[:80])
+        rule = rules_get(event)
         if rule is None:
             return
-        if type(args) is not tuple:
-            raise RuntimeError(f"{SANDBOX_BLOCKED}: {event}")
-        busy = True
+        if _type(args) is not _tuple:
+            raise _RuntimeError(blocked + ": " + event)
+        if rule == r_open:
+            if open_ok(args):
+                return
+            raise _RuntimeError(blocked + ": " + event)
+        if (rule == r_getattr and _len(args) == 2 and _type(args[0]) is frame_type
+                and _type(args[1]) is _str and args[1] == "f_code"):
+            return   # code of a frame: harmless, and bots can't get frames in the first place
+        ok = False
+        was_enabled = gc_isenabled()
+        gc_disable()
         try:
             try:
-                caller = getframe(1)   # the Python frame that raised the event
-            except ValueError:
-                caller = None
-            ok = decide(rule, args, caller)
-        except Exception:  # noqa: BLE001 - any doubt means "no"
+                raise _Probe
+            except _Probe as probe:
+                tb = probe.__traceback__
+            token = tb
+            here = tb.tb_frame          # consumes the token (see above)
+            if token is not None:       # our own event never arrived: fail closed
+                token = None
+            else:
+                caller = here.f_back    # the frame that raised `event`
+                ok = decide(rule, args, caller)
+            if gc_isenabled():          # someone re-enabled gc while we were deciding
+                ok = False
+        except _Exception:
             ok = False
         finally:
-            caller = None
-            busy = False
+            token = None
+            tb = here = caller = None
+            if was_enabled:
+                gc_enable()
         if not ok:
-            raise RuntimeError(f"{SANDBOX_BLOCKED}: {event}")
+            raise _RuntimeError(blocked + ": " + event)
 
     sys.addaudithook(hook)
 
@@ -517,12 +826,13 @@ class Runner:
         self.send({"t": "move", "id": gid, "uci": uci})
 
     def _load_bot(self) -> None:
+        if self.bot_dir not in sys.path:
+            sys.path.append(self.bot_dir)  # END of sys.path: never shadows stdlib/chess
         install_audit_hook(self.bot_dir)   # from here on the bot's process is sandboxed
         try:
-            if self.bot_dir not in sys.path:
-                sys.path.append(self.bot_dir)  # END of sys.path: never shadows stdlib/chess
             path = os.path.join(self.bot_dir, "bot.py")
-            spec = importlib.util.spec_from_file_location("bot", path)
+            spec = importlib.util.spec_from_file_location(
+                "bot", path, loader=_SourceOnlyLoader("bot", path))   # never a cached .pyc
             if spec is None or spec.loader is None:
                 raise ImportError(f"cannot load {path}")
             module = importlib.util.module_from_spec(spec)

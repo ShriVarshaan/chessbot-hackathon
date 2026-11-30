@@ -1,6 +1,11 @@
-"""Trusted per-bot supervisor (Linux only; PID 2 under tini inside the bot container).
+"""Trusted per-bot supervisor (Linux only; PID 1 of the bot container, no init process).
 
-    supervisor.py --bot DIR [--runner PATH]
+    python -I supervisor.py --bot DIR [--runner PATH] [--require-nondumpable]
+
+As PID 1 it only gets the signals it handles: SIGINT is ignored, SIGTERM runs the normal
+shutdown (SIGCONT + SIGTERM the child's group, SIGKILL after 1 s, reap, exit 0). With
+`--require-nondumpable`, failing to set PR_SET_DUMPABLE=0 or to use PR_SET_PDEATHSIG is fatal
+(exit 3) before any input is read.
 
 Speaks the protocol with the referee on its own stdin/stdout. At `hello` it spawns the
 untrusted `runner.py --proto-fds R,W` child exactly once, in its own process group, with a
@@ -58,39 +63,58 @@ def _write_all(fd: int, data: bytes) -> None:
         view = view[os.write(fd, view):]
 
 
-def _child_preexec(parent_pid: int):
-    """Runs in the forked child before exec: die with the supervisor (PR_SET_PDEATHSIG).
+_LIBC = []   # lazily loaded libc handle (a list so tests can monkeypatch _prctl instead)
 
-    The referee hard-kills the supervisor on a timeout or invalid output; without this the
-    child (alone in its own session, usually SIGSTOPped) would outlive it. No-op if prctl is
-    unavailable; in a container the teardown kills it anyway.
-    """
+
+def _prctl(option: int, arg: int) -> int:
+    """prctl(option, arg, 0, 0, 0); -1 if it fails or libc/ctypes is unavailable."""
     try:
-        import ctypes
+        if not _LIBC:
+            import ctypes
 
-        libc = ctypes.CDLL(None, use_errno=True)
+            _LIBC.append(ctypes.CDLL(None, use_errno=True))   # no find_library: it spawns
+        return int(_LIBC[0].prctl(option, arg, 0, 0, 0))
     except Exception:  # noqa: BLE001
-        libc = None
+        return -1
 
+
+def set_nondumpable() -> bool:
+    """PR_SET_DUMPABLE=0: the same-uid bot can't ptrace us or open /proc/<us>/fd/*."""
+    return _prctl(PR_SET_DUMPABLE, 0) == 0
+
+
+def harden(require: bool) -> bool:
+    """Make the supervisor non-dumpable and check PR_SET_PDEATHSIG works.
+
+    Returns False (caller exits 3) only when `require` is set and something failed.
+    """
+    problems = []
+    if not set_nondumpable():
+        problems.append("PR_SET_DUMPABLE=0 failed")
+    if _prctl(PR_SET_PDEATHSIG, 0) != 0:   # probe on ourselves: 0 = no signal (the default)
+        problems.append("PR_SET_PDEATHSIG unavailable")
+    for problem in problems:
+        _log(f"FATAL: {problem}" if require else f"{problem}; continuing")
+    return not (require and problems)
+
+
+def _child_preexec(parent_pid: int, require: bool):
+    """Runs in the forked child before exec.
+
+    Restores default SIGINT/SIGTERM (ignored dispositions survive exec), and makes the child
+    die with the supervisor (PR_SET_PDEATHSIG): the referee hard-kills the supervisor on a
+    timeout or invalid output, and the child, alone in its own session and usually
+    SIGSTOPped, would otherwise outlive it outside a container.
+    """
     def preexec() -> None:
-        if libc is not None:
-            libc.prctl(PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0)
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        if _prctl(PR_SET_PDEATHSIG, int(signal.SIGKILL)) != 0 and require:
+            raise RuntimeError("PR_SET_PDEATHSIG failed in the bot child")
         if os.getppid() != parent_pid:   # the supervisor died before prctl took effect
             os._exit(1)
 
     return preexec
-
-
-def set_nondumpable() -> None:
-    """PR_SET_DUMPABLE=0: the same-uid bot can't ptrace us or open /proc/<us>/fd/*."""
-    try:
-        import ctypes
-
-        libc = ctypes.CDLL(None, use_errno=True)   # no find_library: it would spawn processes
-        if libc.prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0:
-            _log(f"PR_SET_DUMPABLE failed: errno {ctypes.get_errno()}; continuing")
-    except Exception as exc:  # noqa: BLE001
-        _log(f"PR_SET_DUMPABLE unavailable ({exc!r}); continuing")
 
 
 class _Exit(Exception):
@@ -100,7 +124,9 @@ class _Exit(Exception):
 
 
 class Supervisor:
-    def __init__(self, bot_dir: str, runner: str):
+    def __init__(self, bot_dir: str, runner: str, require_hardening: bool = False):
+        self.require_hardening = require_hardening
+        self.shutting_down = False
         self.bot_dir = bot_dir
         self.runner = runner
         self.poller = select.poll()
@@ -119,9 +145,15 @@ class Supervisor:
         self.fault: str | None = None    # deferred failure for the next go
 
     # -- main loop -----------------------------------------------------------------------
+    def on_sigterm(self, signum, frame) -> None:
+        """SIGTERM (e.g. `docker stop`): leave the loop and run the normal shutdown."""
+        if not self.shutting_down:
+            raise _Exit(0)
+
     def run(self) -> int:
-        self._register(0, select.POLLIN)
+        code = 1
         try:
+            self._register(0, select.POLLIN)
             while True:
                 for fd, _events in self.poller.poll():
                     if fd not in self.active:
@@ -135,9 +167,12 @@ class Supervisor:
                     elif fd == self.to_child:
                         self._flush_child()
         except _Exit as done:
-            return self._shutdown(done.code)
+            code = done.code
         except BrokenPipeError:   # the referee went away
-            return self._shutdown(1)
+            code = 1
+        finally:
+            self._shutdown()       # always: also on an unexpected exception
+        return code
 
     def _register(self, fd: int, mask: int) -> None:
         self.poller.register(fd, mask)
@@ -197,8 +232,11 @@ class Supervisor:
         self.spawned = True
         try:
             self._spawn()
-        except OSError as exc:
+        except (OSError, subprocess.SubprocessError) as exc:
             self.child_dead = True
+            if self.require_hardening:
+                _log(f"FATAL: cannot start the bot child with the required hardening: {exc}")
+                raise _Exit(3) from None
             self._error(None, "startup", f"cannot start bot process: {exc}")
             return
         self.awaiting = ("hello", None)
@@ -230,12 +268,13 @@ class Supervisor:
                 fcntl.fcntl(c_in_w, F_SETPIPE_SZ, 2 * MAX_LINE)
             except OSError:
                 pass
-            cmd = [sys.executable, "-u", self.runner, "--bot", self.bot_dir,
+            flags = ["-I", "-u"] if sys.flags.isolated else ["-u"]
+            cmd = [sys.executable, *flags, self.runner, "--bot", self.bot_dir,
                    "--proto-fds", f"{c_in_r},{c_out_w}"]
             self.proc = subprocess.Popen(
                 cmd, stdin=subprocess.DEVNULL, stdout=log_w, stderr=log_w,
                 pass_fds=(c_in_r, c_out_w), close_fds=True, start_new_session=True,
-                preexec_fn=_child_preexec(os.getpid()))
+                preexec_fn=_child_preexec(os.getpid(), self.require_hardening))
         except BaseException:
             for fd in mine:
                 os.close(fd)
@@ -377,7 +416,11 @@ class Supervisor:
             self.log += data[:room]
 
     # -- shutdown ------------------------------------------------------------------------
-    def _shutdown(self, code: int) -> int:
+    def _shutdown(self) -> None:
+        """Idempotent: stop the child (SIGCONT+SIGTERM, SIGKILL after 1 s), reap, dump log."""
+        if self.shutting_down:
+            return
+        self.shutting_down = True
         if self.proc is not None and not self.child_dead:
             self._signal(signal.SIGCONT)
             self._signal(signal.SIGTERM)
@@ -396,7 +439,6 @@ class Supervisor:
                 _write_all(2, bytes(self.log))
             except OSError:
                 pass
-        return code
 
     def _drain_log_for(self, seconds: float, cap: float = 0.2) -> None:
         """Drain the log pipe for up to `seconds` (at least until it is momentarily empty,
@@ -419,9 +461,15 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="supervisor.py")
     parser.add_argument("--bot", required=True)
     parser.add_argument("--runner", default=os.path.join(_HERE, "runner.py"))
+    parser.add_argument("--require-nondumpable", action="store_true",
+                        help="exit 3 if PR_SET_DUMPABLE=0 or PR_SET_PDEATHSIG is unavailable")
     args = parser.parse_args(argv)
-    set_nondumpable()
-    return Supervisor(args.bot, args.runner).run()
+    if not harden(args.require_nondumpable):
+        return 3                     # before reading any input
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    supervisor = Supervisor(args.bot, args.runner, args.require_nondumpable)
+    signal.signal(signal.SIGTERM, supervisor.on_sigterm)
+    return supervisor.run()
 
 
 if __name__ == "__main__":

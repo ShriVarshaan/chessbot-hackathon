@@ -4,6 +4,7 @@ from __future__ import annotations
 import io
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -307,3 +308,130 @@ def test_supervisor_is_not_dumpable():
         ctl.wait()
         t.send({"t": "quit"})
         t.close()
+
+
+# --- fix round: supervisor as PID 1 (no init) ---------------------------------------------
+
+def _sig_mask(pid: int, field: str) -> int:
+    for line in Path(f"/proc/{pid}/status").read_text().splitlines():
+        if line.startswith(field + ":"):
+            return int(line.split()[1], 16)
+    raise KeyError(field)
+
+
+def _bit(sig) -> int:
+    return 1 << (int(sig) - 1)
+
+
+def test_sigint_does_not_kill_supervisor_and_child_gets_default_handlers():
+    t = sup("greedy")
+    child = handshake(t)
+    os.kill(t.pid, signal.SIGINT)
+    time.sleep(0.2)
+    t.send({"t": "ping", "id": 2})
+    assert t.recv(5).msg == {"t": "pong", "id": 2}
+    assert state(child) == "T"
+    assert _sig_mask(t.pid, "SigIgn") & _bit(signal.SIGINT)
+    assert not _sig_mask(child, "SigIgn") & (_bit(signal.SIGINT) | _bit(signal.SIGTERM))
+    t.send({"t": "quit"})
+    assert t.close().exit_code == 0
+
+
+def test_sigterm_shuts_down_cleanly_with_a_frozen_child():
+    t = sup("ponderer")
+    child = handshake(t)
+    t.send(GO1)
+    assert t.recv(10).msg["t"] == "move"
+    assert wait_for(lambda: state(child) == "T")
+    t0 = time.monotonic()
+    os.kill(t.pid, signal.SIGTERM)
+    assert t.recv(5).error == "eof"
+    assert t.close().exit_code == 0
+    assert time.monotonic() - t0 < 3.0
+    assert state(child) is None and group_members(child) == []
+
+
+def test_sigterm_before_hello_exits_0():
+    t = sup("greedy")
+    t.start()
+    t.send({"t": "ping", "id": 1})
+    assert t.recv(10).msg == {"t": "pong", "id": 1}
+    os.kill(t.pid, signal.SIGTERM)
+    assert t.recv(5).error == "eof"
+    assert t.close().exit_code == 0
+
+
+def test_require_nondumpable_exits_3_before_reading_input_when_prctl_fails(monkeypatch, capfd):
+    from harness import supervisor as S
+
+    monkeypatch.setattr(S, "_prctl", lambda option, arg: -1)
+    assert S.main(["--bot", str(FAKE / "greedy"), "--require-nondumpable"]) == 3
+    err = capfd.readouterr().err
+    assert "FATAL" in err and "PR_SET_DUMPABLE" in err
+
+
+def test_require_nondumpable_exits_3_when_pdeathsig_is_unavailable(monkeypatch, capfd):
+    from harness import supervisor as S
+
+    monkeypatch.setattr(S, "_prctl", lambda option, arg: 0 if option == S.PR_SET_DUMPABLE else -1)
+    assert S.main(["--bot", str(FAKE / "greedy"), "--require-nondumpable"]) == 3
+    assert "PR_SET_PDEATHSIG" in capfd.readouterr().err
+
+
+def test_without_require_flag_prctl_failure_is_only_logged(monkeypatch, capfd):
+    from harness import supervisor as S
+
+    monkeypatch.setattr(S, "_prctl", lambda option, arg: -1)
+    assert S.harden(require=False) is True
+    assert S.harden(require=True) is False
+    err = capfd.readouterr().err
+    assert "continuing" in err and "FATAL" in err
+
+
+def test_require_nondumpable_flag_works_when_prctl_succeeds():
+    t = SubprocessTransport([sys.executable, "-u", str(SUPERVISOR), "--bot", str(FAKE / "greedy"),
+                             "--require-nondumpable"])
+    child = handshake(t)
+    t.send(GO1)
+    assert t.recv(10).msg["t"] == "move"
+    t.send({"t": "quit"})
+    assert t.close().exit_code == 0
+    assert state(child) is None
+
+
+def test_isolated_mode_supervisor_runs_child_isolated_too():
+    t = SubprocessTransport([sys.executable, "-I", str(SUPERVISOR), "--bot", str(FAKE / "greedy")])
+    child = handshake(t)
+    argv = Path(f"/proc/{child}/cmdline").read_bytes().split(b"\0")
+    assert b"-I" in argv
+    t.send(GO1)
+    assert t.recv(10).msg["t"] == "move"
+    t.send({"t": "quit"})
+    assert t.close().exit_code == 0
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() != 0 or not shutil.which("unshare"),
+                    reason="needs root + unshare for a private pid namespace")
+def test_supervisor_as_pid_1_plays_and_honours_sigterm():
+    # `unshare --pid --fork` makes the supervisor PID 1 of a fresh pid namespace, as in the
+    # container (no init). PID 1 only receives signals it has a handler for.
+    cmd = ["unshare", "--pid", "--fork", "--kill-child", sys.executable, "-I", str(SUPERVISOR),
+           "--bot", str(FAKE / "greedy"), "--require-nondumpable"]
+    out = play_game(SubprocessTransport(cmd), sup("random_mover"), GameConfig(**FAST))
+    assert out.termination in RULE_ENDS, out.detail
+    assert out.exit_info["white"].exit_code == 0
+
+    t = SubprocessTransport(cmd)
+    t.start()
+    t.send({"t": "hello", "v": 1})
+    assert t.recv(20).msg == {"t": "ready", "v": 1}
+    (pid1,) = children(t.pid)                         # host pid of the namespace's PID 1
+    assert Path(f"/proc/{pid1}/status").read_text().count("NSpid:") == 1
+    nspid = [l for l in Path(f"/proc/{pid1}/status").read_text().splitlines()
+             if l.startswith("NSpid:")][0].split()
+    assert nspid[-1] == "1"
+    (child,) = children(pid1)
+    os.kill(pid1, signal.SIGTERM)
+    assert t.recv(5).error == "eof"
+    assert t.close().exit_code == 0
+    assert state(pid1) is None and state(child) is None

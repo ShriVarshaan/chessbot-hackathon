@@ -611,7 +611,38 @@ def test_hook_bot_pyc_files_are_never_loaded(tmp_path):
     assert "RESULT from-source / sourceless pyc not loadable" in out.detail, out.detail
 
 
-@pytest.mark.parametrize("name", ["sb_legit", "sb_legit2"])
+@pytest.mark.parametrize("name", ["sb_legit", "sb_legit2", "sb_codecs"])
 def test_hook_still_allows_the_reviewers_legit_pattern_bots(name):
     out = play(name, "random_mover", ply_cap=12)
     assert out.termination in RULE_ENDS, out.detail
+
+
+# --- T01b round 2: F1-F3 ----------------------------------------------------------------
+
+@pytest.mark.parametrize("name", [
+    "sb_dcpatch",     # F1 (h16): a helper of the genuine dataclasses module patched
+    "sb_dccopy",      # F1 (h12): the real dataclasses.py exec'd into a bot module
+])
+def test_hook_dataclasses_site_refuses_tampered_dataclasses(name):
+    out = play(name, "random_mover")
+    assert (out.result, out.termination) == ("0-1", "exception"), out.detail
+    _no_pwn(out)
+    _blocked(out, "compile")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="/proc/self/fd and pipes as files: POSIX")
+def test_hook_marshal_refuses_bytecode_outside_the_real_pycache():
+    """F2 (h17): an in-memory .pyc served through a pipe at /proc/self/fd/N."""
+    out = play("sb_pipepyc", "random_mover")
+    assert out.termination == "exception", out.detail
+    _no_pwn(out)
+    _blocked(out, "marshal.loads")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="dlopen of a system .so: Linux")
+def test_hook_encodings_carveout_is_only_for_the_codec_registry():
+    """F3 (h19's last step): `encodings.*` extension import laundered through copy."""
+    out = play("sb_encodings_carveout", "random_mover")
+    assert out.termination == "exception", out.detail
+    _no_pwn(out)
+    _blocked(out, "import")

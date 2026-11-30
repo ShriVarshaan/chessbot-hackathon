@@ -54,36 +54,51 @@ def _tail(text: str) -> str:
 
 
 # ---------------------------------------------------------------------------------------------
-# Runtime audit hook (PEP 578): a second layer behind the static checker (harness/rules.py).
+# Runtime audit hook (PEP 578): a TRIPWIRE behind the static checker (harness/rules.py).
 #
 # Installed right before bot.py is imported; CPython offers no way to remove it. It is NOT the
-# security boundary (the container is), but it stops whole classes of tricks that a static
-# checker can't see: code from strings, frame walking, process/thread/socket creation,
-# writes, ctypes. A blocked event raises RuntimeError("blocked by arena sandbox: <event>").
+# security boundary. It stops the tricks a static checker can't see in ordinary bot code: code
+# from strings, frame walking, process/thread/socket creation, writes, ctypes, non-allowlisted
+# imports. A blocked event raises RuntimeError("blocked by arena sandbox: <event>").
 #
-# Hardening (T01b):
+# What it can NOT stop (known residuals, deliberately not chased further):
+#   - A bot that defeats the static checker can reach any stdlib module via the import
+#     machinery without an import event (importlib, `_bootstrap`), and can reach native code
+#     in-process; only the container (no network, read-only, pids-limit 2, cap-drop,
+#     non-root, 512 MB) confines it.
+#   - F4: library code exec'd outside the genuine import machinery (e.g. a real stdlib file's
+#     exact bytes compiled and exec'd into a bot namespace) gets library identity; it is a
+#     known, deliberately unfixed gap. Only its effects that raise audit events are judged.
+#   - Library callbacks can still launder calls to bot-chosen callables (e.g. a __reduce__
+#     result called by copy); imports laundered that way are judged as the bot's (M3), and
+#     every other capability still has to pass its own event.
+#   - CPython raises no event for some primitives (e.g. _posixsubprocess.fork_exec,
+#     os.memfd_create, os.write to any fd); pids-limit and the read-only container cover them.
+#
+# How it is built (T01b):
 #   I1  Nothing mutable is read while deciding. install_audit_hook copies every table into
 #       immutable closure locals and aliases every builtin it uses; the nested functions contain
 #       no LOAD_GLOBAL at all (a unit test disassembles them). Rebinding module globals,
 #       builtins, os.path, sys._getframe, gc.* ... after install changes nothing.
 #   I2  No Python-level stdlib calls while deciding: paths go through a string-only normaliser
 #       written here; roots are precomputed. The trusted string-compile sites are pinned:
-#       namedtuple must match its exact template; dataclasses must be called from
-#       dataclasses._process_class, with only exact dataclasses.Field objects whose stored
-#       names are identifiers (a Field subclass could compute crafted names).
+#       namedtuple must match its exact template; dataclasses must be running
+#       dataclasses._process_class of the genuine module (F1: f_globals identity, and every
+#       dataclasses global, class dict and builtin unchanged since install), with only exact
+#       dataclasses.Field objects whose stored names are identifiers.
 #   I3  No privileged window: the hook finds its caller through a traceback it raises itself,
 #       and the one nested event that access causes is matched by object identity (a one-shot
 #       token nobody else can hold). Every other nested event (a GC finalizer, a signal
 #       handler) is judged like any other event. gc is disabled while deciding; any change of
 #       that state fails closed.
 #   M1  Bot modules load from .py source only (no sourceless .pyc, no cached bytecode), and
-#       marshal.loads is allowed only for the stdlib SourceFileLoader on library paths.
+#       marshal.loads is allowed only for the stdlib SourceFileLoader reading a library
+#       source's own __pycache__/<stem>.<cache_tag>.pyc (F2).
 #   M2  bot_modules lists only names that really resolve into the bot folder.
 #   M3  Library code may import its dependencies only with an `import` statement, so a bot
 #       callable smuggled into a library callback (copy's __reduce__ -> __import__) is judged
-#       as bot code. KNOWN RESIDUAL: other library callbacks can still launder *non-import*
-#       calls (e.g. a __reduce__ returning a bot-chosen callable); every capability they could
-#       reach is still blocked by its own event.
+#       as bot code. The one exception is the codec registry: encodings.search_function
+#       importing a module of the stdlib encodings package (F3).
 # ---------------------------------------------------------------------------------------------
 
 # TODO(T05): import this from harness/rules.py once it is merged, so both layers share one list.
@@ -190,6 +205,22 @@ def install_audit_hook(bot_dir: str) -> None:
     source_file_loader = importlib.machinery.SourceFileLoader
     field_type = dataclasses.Field                    # the original class, not a later rebinding
     field_name_slot = dataclasses.Field.__dict__["name"]   # its slot descriptor: reads no bot code
+    # F1: the dataclasses compile site is trusted only while it runs the genuine module, and
+    # only while nothing that feeds its source generation has been swapped: every module
+    # global, every class dict of a class it defines (e.g. _FuncBuilder), every builtin.
+    import builtins as _builtins
+    missing = object()
+    dc_globals = dataclasses.__dict__
+    dc_get = dc_globals.get
+    dc_snapshot = _tuple(dc_globals.items())
+    dc_class_snapshots = _tuple(
+        (value.__dict__.get, _tuple(value.__dict__.items()))
+        for value in dc_globals.values()
+        if isinstance(value, type) and value.__module__ == "dataclasses")
+    builtins_get = _builtins.__dict__.get
+    builtins_snapshot = _tuple(_builtins.__dict__.items())
+    cache_tag = sys.implementation.cache_tag
+    cache_tag = cache_tag.lower() if os.name == "nt" else cache_tag
     import_name_op = dis.opmap["IMPORT_NAME"]
     windows = os.name == "nt"
     sep = "\\" if windows else "/"
@@ -240,6 +271,8 @@ def install_audit_hook(bot_dir: str) -> None:
     importlib_prefix = std + sep + "importlib" + sep
     bootstrap_external = importlib_prefix + "_bootstrap_external.py"
     dataclasses_file = std + sep + "dataclasses.py"
+    encodings_prefix = std + sep + "encodings" + sep
+    encodings_search = (encodings_prefix + "__init__.py", "search_function")
     namedtuple_site = (std + sep + "collections" + sep + "__init__.py", "namedtuple")
     dataclass_sites = frozenset({(dataclasses_file, "_create_fn"),            # 3.12
                                  (dataclasses_file, "add_fns_to_class")})     # 3.13+
@@ -397,6 +430,19 @@ def install_audit_hook(bot_dir: str) -> None:
                 return False
         return True
 
+    def dataclasses_untouched():
+        for key, value in dc_snapshot:
+            if dc_get(key, missing) is not value:
+                return False
+        for get, items in dc_class_snapshots:
+            for key, value in items:
+                if get(key, missing) is not value:
+                    return False
+        for key, value in builtins_snapshot:
+            if builtins_get(key, missing) is not value:
+                return False
+        return True
+
     def dataclass_ok(caller):
         # The site must be running for dataclasses._process_class (not called directly), and
         # every field it generates code from must be a plain dataclasses.Field (exactly that
@@ -409,6 +455,10 @@ def install_audit_hook(bot_dir: str) -> None:
             if normpath(code.co_filename) != dataclasses_file:
                 return False
             if code.co_name == "_process_class":
+                if frame.f_globals is not dc_globals:      # a re-exec'd copy of dataclasses.py
+                    return False
+                if not dataclasses_untouched():
+                    return False
                 fields = frame.f_locals.get("fields")
                 if _type(fields) is not _dict:
                     return False
@@ -443,7 +493,15 @@ def install_audit_hook(bot_dir: str) -> None:
             i = frame.f_lasti
             if 0 <= i < _len(code) and code[i] == import_name_op:
                 return True
-            return name.startswith("encodings.")   # codec lookups (encodings.search_function)
+            # F3: codec lookups only: the stdlib's encodings.search_function importing a module
+            # of the stdlib encodings package (an extension's filename must be in there too).
+            if name.startswith("encodings.") and site_of(frame) == encodings_search:
+                filename = args[1] if _len(args) > 1 else None
+                if filename is None:
+                    return True
+                p = normpath(filename)
+                return p is not None and p.startswith(encodings_prefix)
+            return False
         if rule == r_compile:
             site = site_of(caller)
             if site in compile_only_sites:
@@ -503,7 +561,22 @@ def install_audit_hook(bot_dir: str) -> None:
             if _type(local.get("self")) is not source_file_loader:
                 return False
             source_path = normpath(local.get("source_path"))
-            return source_path is not None and source_path.startswith(lib_prefixes)
+            if source_path is None or not source_path.startswith(lib_prefixes):
+                return False
+            # F2: and the bytecode must come from that source's own __pycache__ entry
+            # (<dir>/__pycache__/<stem>.<cache_tag>[.opt-N].pyc), never from elsewhere.
+            cut = source_path.rfind(sep)
+            base = source_path[cut + 1:]
+            if not base.endswith(".py"):
+                return False
+            expected = (source_path[:cut] + sep + "__pycache__" + sep + base[:-3] + "."
+                        + cache_tag)
+            bytecode_path = normpath(local.get("bytecode_path"))
+            if bytecode_path is None or not bytecode_path.startswith(expected):
+                return False
+            rest = bytecode_path[_len(expected):]
+            return rest == ".pyc" or (rest.startswith(".opt-") and rest.endswith(".pyc")
+                                      and sep not in rest)
         return False
 
     # ---- the hook ---------------------------------------------------------------------------

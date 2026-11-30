@@ -3,7 +3,7 @@
 Last updated: 2026-11-29. Read this file, then `docs/PLAN.md`, then `git log`.
 
 ## Current milestone
-**M1 / wave A: in progress.** 8 tasks are running in parallel worktrees from BASE `aa491a6` (briefs committed in `aa491a6`).
+**M1 / wave A: in progress.** 5 of 8 merged (T02, T03, T04, T08, T10a). M3 (rules engine: T02–T04) is verified on `main`. Open: T01, T05, T06.
 
 ## Completed
 | Step | Commit | Evidence |
@@ -29,27 +29,28 @@ Last updated: 2026-11-29. Read this file, then `docs/PLAN.md`, then `git log`.
 ## Task status
 | ID | Status | Branch | Worktree | BASE | Review verdict |
 |---|---|---|---|---|---|
-| T00a | done | main | — | — | — |
-| T00b | merged | (deleted) | (removed) | `07dae45` | ready to merge |
-| T00c | done (measurement) | — | scratch | — | accepted |
-| T01 | running (systems-engineer) | `task/T01-harness-core` | `.worktrees/T01` | `aa491a6` | pending (security-reviewer) |
-| T02 | running (implementer) | `task/T02-swiss` | `.worktrees/T02` | `aa491a6` | pending (reviewer) |
-| T03 | running (implementer) | `task/T03-standings` | `.worktrees/T03` | `aa491a6` | pending (reviewer) |
-| T04 | running (implementer) | `task/T04-knockout` | `.worktrees/T04` | `aa491a6` | pending (reviewer) |
-| T05 | running (implementer) | `task/T05-rules` | `.worktrees/T05` | `aa491a6` | pending (security-reviewer) |
-| T06 | running (frontend-implementer) | `task/T06-display` | `.worktrees/T06` | `aa491a6` | pending (reviewer) |
-| T08 | running (implementer) | `task/T08-baselines` | `.worktrees/T08` | `aa491a6` | pending (reviewer) |
-| T10a | running (implementer) | `task/T10a-store` | `.worktrees/T10a` | `aa491a6` | pending (reviewer) |
+| T00a–c | done | — | — | — | — |
+| T02 | **merged** `e8ecd86` | — | — | `aa491a6` | ready (round 0) |
+| T03 | **merged** `8973ddf` | — | — | `aa491a6` | ready (round 0) |
+| T04 | **merged** `e73b2d7` | — | — | `aa491a6` | ready after 1 fix round |
+| T08 | **merged** `b911bed` | — | — | `aa491a6` | ready (round 0) |
+| T10a | **merged** `75cee9c` | — | — | `aa491a6` | ready after 2 fix rounds |
+| T01 | implementing; 3 commits so far (`f10eb6e`), supervisor + its tests remaining | `task/T01-harness-core` | `.worktrees/T01` | `aa491a6` | pending (security-reviewer) |
+| T05 | fix round 1 (security review: NOT ready; 4 critical bypass classes, see `docs/reports/T05.md`) | `task/T05-rules` | `.worktrees/T05` | `aa491a6` | NOT ready → re-review |
+| T06 | fix round 1 (review: with fixes; PROTOCOL v1.2 names/title, bigger boards, clock throttle, pause) | `task/T06-display` | `.worktrees/T06` | `aa491a6` | with fixes → re-review |
 
-**Resuming mid-wave:** subagents don't survive a session restart. For each branch above, check `git log aa491a6..task/<id>`. If there are commits, review them against the brief. If there are none, re-dispatch from the brief.
+**Resuming mid-wave:** subagents don't survive a session restart. For each open branch: `git -C .worktrees/<id> log aa491a6..HEAD` and `git status`. Then either re-dispatch from the brief plus the review findings in `docs/reports/<id>.md`, or review what's committed. On 2026-11-29 the 5-hour usage limit interrupted T01 and T06 mid-task; both were resumed on 2026-11-30.
 
 ## Unmerged branches
-- All 8 wave A branches above (in progress).
+- `task/T01-harness-core`, `task/T05-rules`, `task/T06-display` (in progress)
 
 ## Open decisions
 None. Topology is decided: WSL Ubuntu (B).
 
 ## Known issues
+- The python-chess 1.11.2 import emits a DeprecationWarning under Python 3.14 (`asyncio.DefaultEventLoopPolicy`). This is upstream and harmless; the sandbox uses 3.12.
+- PROTOCOL v1.2 (2026-11-29): the display events carry team names and the title.
+- The usage limit can interrupt long waves. Keep this file current so work can resume.
 - Project agents created mid-session loaded after a short delay. They're dispatchable by name now (`subagent_type: implementer`, etc.). Until they loaded, `general-purpose` with a role-file pointer was used (T00b, T00c).
 - Subagents can't write report files directly (the harness blocks writes it classifies as a "report"). Rule from now on: implementers return their report text in their final message, and the orchestrator saves it to `docs/reports/Txx.md`. Same for the reviewer verdicts worth keeping.
 - The T00c raw data is in session scratch, which isn't durable. The summary is in `docs/spikes/T00c-latency.md`.

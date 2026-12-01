@@ -26,7 +26,7 @@ Last updated: 2026-12-01. A fresh session should read **this file**, then `docs/
 | M10 timing study | ✅ N=4 recommended; p99 overcharge 9.3 ms (`docs/TIMING.md`) |
 | M11 Linux/EC2 setup | ✅ `scripts/setup_ubuntu.sh`, `scripts/ec2-user-data.sh` (run on the existing WSL distro; a clean-distro and EC2 rehearsal are the owner's steps) |
 | M12 anti-cheat | ✅ `arena/anticheat.py` (unit-verified; no Stockfish on this machine, engine part tested with a fake engine) |
-| M13 docs + final review | ✅ RUNBOOK, TIMING, README; final security review With fixes → all fixed (`docs/reports/security-M13.md`). **Remaining owner steps:** live demo with you, then tag `v1.0-event`; optional EC2 rehearsal |
+| M13 docs + final review | ✅ RUNBOOK, TIMING, README; final security review With fixes → all fixed (`docs/reports/security-M13.md`). Live demo seen by the owner; tagged `v1.0-event`. Optional: EC2 rehearsal |
 
 ## Merged to `main` (all tests passing)
 | Task | What | Merge commit |
@@ -114,7 +114,7 @@ Open: docker calls in the main loop are still synchronous (M4, partly addressed)
 
 ## Next milestones (in order)
 1. **Starter repo for participants:** `C:/Users/varsh/Documents/chessbot-starter` is a separate local git repo with the kit's contents (the same files as `dist/starter_kit.zip`, plus `.gitignore`/`.gitattributes`). Remote: https://github.com/ShriVarshaan/chessbot-starter-repo (pushed 2026-12-01; a fresh clone from GitHub passes `check.py`). After any change to `starter_kit/`, run `python -m arena export-kit`, unzip it over that folder, and commit there.
-1. **Project complete.** Owner steps: run `python -m arena demo --parallel 4` in WSL and look at http://localhost:8000 together; then `git tag v1.0-event && git push origin v1.0-event`. Optional: EC2 rehearsal (RUNBOOK §8), a fresh `bench-timing` on the event day, and Stockfish plus reference engines for `anticheat`.
+1. **Project complete; tagged `v1.0-event`.** Optional owner steps: EC2 rehearsal (RUNBOOK section 8), a fresh `bench-timing` on the event day, and Stockfish plus reference engines for `anticheat`.
 
 ## Open decisions
 - None blocking. Approved deviations are already recorded: the memory-aware parallel clamp; supervisor as PID 1 with `--pids-limit=2` and no `--init`; `--ipc=none`; container boot excluded from the startup budget.

@@ -113,6 +113,7 @@ Open: docker calls in the main loop are still synchronous (M4, partly addressed)
 - `arena/bench_timing.py` is the seed for T15 (M10).
 
 ## Next milestones (in order)
+1. **Starter repo for participants:** `C:/Users/varsh/Documents/chessbot-starter` is a separate local git repo with the kit's contents (the same files as `dist/starter_kit.zip`, plus `.gitignore`/`.gitattributes`). It has no remote yet: the owner creates an empty GitHub repo, then `git remote add origin <url> && git push -u origin main`. After any change to `starter_kit/`, run `python -m arena export-kit`, unzip it over that folder, and commit there.
 1. **Project complete.** Owner steps: run `python -m arena demo --parallel 4` in WSL and look at http://localhost:8000 together; then `git tag v1.0-event && git push origin v1.0-event`. Optional: EC2 rehearsal (RUNBOOK §8), a fresh `bench-timing` on the event day, and Stockfish plus reference engines for `anticheat`.
 
 ## Open decisions

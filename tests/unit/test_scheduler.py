@@ -417,3 +417,51 @@ def test_failed_sweep_quarantines_the_cpu_until_it_succeeds(tmp_path):
     assert 1 in sched.quarantine and 1 not in sched.slots.free()
     sched._retry_quarantine()                       # now succeeds -> released
     assert sched.quarantine == {} and 1 in sched.slots.free()
+
+
+# --------------------------------------------------------------------------- rerun / void
+
+def test_rerun_command_replays_a_finished_game(tmp_path):
+    cfg = make_cfg(rounds=1, ko=2, parallel=2)
+    store, t = setup(tmp_path, cfg, TEAMS[:2])
+    sink = Sink()
+    sched = make_sched(store, t, cfg, sink=sink)
+    sched.startup()
+    wait_for(sched.done, tick=sched.tick)
+    first = {r.game_id: r for r in store.results()}
+    target = "F-G1"
+    assert target in first
+    store.enqueue_command("rerun", {"game_id": target, "force": True})
+    sched.tick()
+    rows = store._read("SELECT ok, message FROM commands")
+    assert rows[-1][0] == 1, rows
+    wait_for(sched.done, tick=sched.tick)
+    starts = [d["game_id"] for d in sink.of("game_start")]
+    assert starts.count(target) == 2
+    history = [r for r in store.results(include_void=True) if r.game_id == target]
+    assert len(history) == 2 and len([r for r in store.results() if r.game_id == target]) == 1
+    assert (store.dir / "pgn" / f"{target}.v1.pgn").exists()      # the voided copy is kept
+    sched.shutdown()
+
+
+def test_dq_void_through_the_scheduler_annuls_their_swiss_games(tmp_path):
+    cfg = make_cfg(rounds=2, ko=2, parallel=1)
+    store, t = setup(tmp_path, cfg, TEAMS[:4])
+    sink = Sink()
+    sched = make_sched(store, t, cfg, sink=sink)
+    sched.startup()
+    wait_for(lambda: len(store.results()) >= 2, tick=sched.tick)
+    victim = store.results()[0].white
+    played = [r.game_id for r in store.results() if victim in (r.white, r.black)]
+    store.enqueue_command("dq", {"team_id": victim, "reason": "copied engine", "void": True})
+    sched.tick()
+    wait_for(sched.done, tick=sched.tick)
+    status = {s.game_id: st for s, st in store.games()}
+    assert all(status[g] is GameStatus.VOID for g in played)
+    live = store.results()
+    assert not [r for r in live if victim in (r.white, r.black)
+                and r.termination is not Termination.FORFEIT]
+    assert victim not in {row["team_id"] for row in t.display_standings()[:2]}
+    assert t.champion() not in (None, victim)
+    assert sink.of("standings")
+    sched.shutdown()

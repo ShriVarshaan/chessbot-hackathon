@@ -612,9 +612,13 @@ def test_only_bot_is_mounted_from_the_host(image, snap, probe_game):
     for mp in ("/bot", "/etc/resolv.conf", "/etc/hostname", "/etc/hosts"):
         assert "ro" in mounts[mp]["opts"], (mp, mounts[mp])
     assert mounts["/"]["fstype"] == "overlay" and "ro" in mounts["/"]["opts"]
-    # --ipc=none: no /dev/shm (a 64 MB writable tmpfs otherwise) and no mqueue mount.
-    assert "/dev/shm" not in mounts and "/dev/mqueue" not in mounts, sorted(mounts)
-    assert "shm" not in p["mnt.dev"] and "mqueue" not in p["mnt.dev"], p["mnt.dev"]
+    # --ipc=none: no /dev/shm (a 64 MB writable tmpfs otherwise). Docker keeps /dev/mqueue
+    # mounted even with --ipc=none (T07a review); it is the container's own empty IPC
+    # namespace, and POSIX queues can't be opened without the _posixshmem/ctypes routes.
+    assert "/dev/shm" not in mounts, sorted(mounts)
+    assert "shm" not in p["mnt.dev"], p["mnt.dev"]
+    if "/dev/mqueue" in mounts:
+        assert mounts["/dev/mqueue"]["fstype"] == "mqueue", mounts["/dev/mqueue"]
     tmp = mounts["/tmp"]
     assert tmp["fstype"] == "tmpfs" and {"noexec", "nosuid", "nodev", "rw"} <= set(tmp["opts"])
     # The engine's view of a live container: exactly one mount, /bot, read-only.

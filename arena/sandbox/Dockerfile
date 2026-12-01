@@ -13,8 +13,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
 # chess is pure Python (no compiler needed; the slim base ships none).
-RUN --mount=type=cache,target=/root/.cache/pip \
-    pip install --no-cache-dir chess==1.11.2
+RUN pip install --no-cache-dir chess==1.11.2
 
 # The bot user: no home, no shell, no capabilities (dropped at run time).
 RUN groupadd --system --gid 10001 bot \
@@ -25,7 +24,8 @@ RUN groupadd --system --gid 10001 bot \
 # explicitly because a context staged from Windows/drvfs can carry 0777.
 COPY harness/ /opt/harness/
 RUN chown -R root:root /opt/harness \
- && chmod -R u=rwX,go=rX /opt/harness
+ && chmod -R u=rwX,go=rX /opt/harness \
+ && find / -xdev -type f \( -perm -4000 -o -perm -2000 \) -exec chmod a-s {} +
 
 WORKDIR /bot
 USER 10001:10001

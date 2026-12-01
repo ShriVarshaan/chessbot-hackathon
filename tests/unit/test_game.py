@@ -280,9 +280,9 @@ def test_time_forfeit_by_deadline_kills_the_bot():
     out, w, b, _, _ = run([SILENT], [], GameConfig(white_base=30.0))
     assert (out.result, out.termination) == ("0-1", "time_forfeit")
     assert w.killed and not b.killed
-    # deadline = time_left + allowance (median pong 5 ms); the fake clock did not move
+    # deadline = time_left + allowance (median pong 5 ms + 0.5 ms wake); the fake clock did not move
     # between send and recv, so recv got the whole deadline.
-    assert w.recv_timeouts[-1] == pytest.approx(30.005)
+    assert w.recv_timeouts[-1] == pytest.approx(30.0055)
     assert out.clocks["white"] == 0.0
 
 
@@ -293,9 +293,9 @@ def test_time_forfeit_by_charge():
 
 
 def test_reply_just_inside_the_deadline_does_not_flag():
-    # deadline = 30 + 0.005; a reply 1 us before it is charged 29.999999 < 30 -> no flag.
+    # deadline = 30 + 0.0055; a reply 1 us before it is charged 29.999999 < 30 -> no flag.
     # (The exact charged == time_left boundary is covered in test_clock.py.)
-    out, *_ = run([Mv("e2e4", dt=30.005 - 1e-6), SILENT], ["e7e5"], GameConfig(white_base=30.0))
+    out, *_ = run([Mv("e2e4", dt=30.0055 - 1e-6), SILENT], ["e7e5"], GameConfig(white_base=30.0))
     assert out.termination == "time_forfeit"
     assert out.plies == 2  # the near-boundary move counted; White flagged on its second move
     assert out.records[0].time_left_after == pytest.approx(0.500001, abs=1e-7)
@@ -304,20 +304,31 @@ def test_reply_just_inside_the_deadline_does_not_flag():
 def test_increment_added_after_non_flagged_move():
     out, *_ = run(["e2e4", SILENT], [], GameConfig())
     rec = out.records[0]
-    assert rec.charged == pytest.approx(0.095)           # 0.100 - 0.005 allowance
-    assert rec.time_left_after == pytest.approx(30.405)  # 30 - 0.095 + 0.5
+    assert rec.charged == pytest.approx(0.0945)           # 0.100 - (0.005 + 0.0005) allowance
+    assert rec.time_left_after == pytest.approx(30.4055)  # 30 - 0.0945 + 0.5
 
 
 def test_allowance_capped_at_30ms():
     out, *_ = run(["e2e4", SILENT], [], white_kw={"pong_dts": [0.05] * 10},
                   black_kw={"pong_dts": [0.004] * 10})
     assert out.allowance["white"] == pytest.approx(0.030)
-    assert out.allowance["black"] == pytest.approx(0.004)
+    assert out.allowance["black"] == pytest.approx(0.0045)   # 4 ms + 0.5 ms wake
 
 
 def test_allowance_is_median_of_pings():
     cfg = GameConfig(ping_count=3)
     out, *_ = run([SILENT], [], cfg, white_kw={"pong_dts": [0.004, 0.020, 0.010]})
+    assert out.allowance["white"] == pytest.approx(0.0105)   # median 10 ms + 0.5 ms wake
+
+
+def test_wake_allowance_is_added_to_the_median_and_still_capped():
+    cfg = GameConfig(ping_count=3, wake_allowance=0.002)
+    out, *_ = run([SILENT], [], cfg, white_kw={"pong_dts": [0.004, 0.020, 0.010]},
+                  black_kw={"pong_dts": [0.029] * 3})
+    assert out.allowance["white"] == pytest.approx(0.012)
+    assert out.allowance["black"] == pytest.approx(0.030)
+    out, *_ = run([SILENT], [], GameConfig(ping_count=3, wake_allowance=0.0),
+                  white_kw={"pong_dts": [0.010] * 3})
     assert out.allowance["white"] == pytest.approx(0.010)
 
 
@@ -336,7 +347,7 @@ def test_go_is_held_until_pace_after_previous_reply_and_hold_is_not_charged():
     b_go_t = b.gos()[0][0]
     assert b_go_t - w_reply_t == pytest.approx(0.25)
     assert out.records[1].elapsed == pytest.approx(0.1)
-    assert out.records[1].charged == pytest.approx(0.095)
+    assert out.records[1].charged == pytest.approx(0.0945)   # 0.1 - 5.5 ms allowance
 
 
 def test_hold_is_measured_from_the_reply_not_from_the_go():
@@ -592,7 +603,7 @@ def test_event_sequence_and_fields():
     assert set(mv) == {"type", "ply", "uci", "san", "fen", "clocks"}
     assert (mv["ply"], mv["uci"], mv["san"]) == (1, "e2e4", "e4")
     assert mv["fen"] == "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1"
-    assert mv["clocks"]["white"] == pytest.approx(20.405)
+    assert mv["clocks"]["white"] == pytest.approx(20.4055)
     assert mv["clocks"]["black"] == 30.0
     assert events[2]["color"] == "black"
     end = events[-1]

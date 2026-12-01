@@ -62,6 +62,9 @@ class GameConfig:
     pace: float = 0.25
     startup_timeout: float = 10.0
     allowance_cap: float = 0.030
+    # Fixed extra for waking the SIGSTOPped bot (SIGCONT) that a supervisor-answered ping
+    # doesn't pay: T07a measured go-minus-ping at 0.46 ms (1 game) and 0.55 ms (4 games).
+    wake_allowance: float = 0.0005
     ping_count: int = 10
     headers: dict = field(default_factory=dict)   # extra PGN headers (Event, Round, White, Black…)
 
@@ -292,7 +295,8 @@ class _Game:
         for color in COLORS:
             rtts = self.ping_rtts[color]
             med = statistics.median(rtts) if rtts else 0.0
-            self.allowance[color] = min(self.cfg.allowance_cap, max(0.0, med))
+            self.allowance[color] = min(self.cfg.allowance_cap,
+                                        max(0.0, med) + max(0.0, self.cfg.wake_allowance))
 
     def _ping(self, color: str) -> None:
         tr = self.tr[color]

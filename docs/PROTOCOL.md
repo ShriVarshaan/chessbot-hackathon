@@ -1,6 +1,6 @@
 # Protocol and event contracts (CONTRACT FILE: orchestrator-owned)
 
-Version 1.2. Changes need an orchestrator decision logged in `docs/PROGRESS.md`. v1.1 applies T00c findings R1–R5 (`docs/spikes/T00c-latency.md`). v1.2 adds team names and the tournament title to the display events (T06 finding).
+Version 1.3. Changes need an orchestrator decision logged in `docs/PROGRESS.md`. v1.1 applies T00c findings R1–R5 (`docs/spikes/T00c-latency.md`). v1.2 adds team names and the tournament title to the display events (T06 finding). v1.3 adds the fixed SIGCONT wake constant to the allowance (T07a measurement, T07b).
 
 ## 1. Bot interface (participants)
 ```python
@@ -47,7 +47,7 @@ EOF on the container stdout, or the process exiting, means **CRASH**. If no `rea
 
 ## 4. Timing rules (referee side)
 - `t_send = perf_counter()` immediately **before** writing `go` (R1). `t_recv` is stamped by the dedicated reader thread when the reply line arrives.
-- `elapsed = max(0, t_recv − t_send)`; `charged = max(0, elapsed − allowance)`, where `allowance = min(0.030, median RTT of 10 pings at game start)`. The 10 pings are **spaced `pace` apart and interleaved White/Black** so they include the idle-link wake-up cost every real `go` pays (R2, ~2.5 s per game, off-clock). Pings are timed exactly like `go`.
+- `elapsed = max(0, t_recv − t_send)`; `charged = max(0, elapsed − allowance)`, where `allowance = min(0.030, median RTT of 10 pings at game start + wake)`. `wake` = 0.0005 s (`GameConfig.wake_allowance`) covers waking the stopped bot with SIGCONT, which a supervisor-answered ping never pays (T07a: go minus ping 0.46–0.55 ms). The 10 pings are **spaced `pace` apart and interleaved White/Black** so they include the idle-link wake-up cost every real `go` pays (R2, ~2.5 s per game, off-clock). Pings are timed exactly like `go`.
 - Flag if `charged > time_left`. Otherwise `time_left = time_left − charged + inc`.
 - Deadline: if no reply by `t_send + time_left + allowance`, the bot gets **TIME_FORFEIT** and its container is killed.
 - Pacing: the referee doesn't send the next `go` until ≥`pace` seconds (default 0.25) after the previous move was received. The hold is on no clock.

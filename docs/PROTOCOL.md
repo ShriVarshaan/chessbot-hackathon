@@ -74,6 +74,8 @@ EOF on the container stdout, or the process exiting, means **CRASH**. If no `rea
 
 `SlotState` = the latest `game_start` merged with the moves so far and the current clocks and turn, so a reconnecting browser can redraw mid-game.
 
+`fen` in `game_start` and `SlotState` is the position *before* `moves` (normally the start position); the client sets it and then plays every entry of `moves` (book plies, then moves played). It is never updated as moves arrive.
+
 `GET /api/state` returns the same JSON as `snapshot`'s data.
 
 ## 6. Transport interface (`harness/transport.py`)

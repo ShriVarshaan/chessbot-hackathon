@@ -20,8 +20,9 @@ Last updated: 2026-12-01. A fresh session should read **this file**, then `docs/
 | M6 runner (store, state machine, scheduler T10b, CLI T10d) | ✅ done (`6a267bb`, `a244389`, `8bb2643`) |
 | Security review (Opus) of M2 + M6 | ✅ done: With fixes → all fixed (`5696873`); record `docs/reports/security-M2-M6.md` |
 | M5 rest: T11 organiser checker | ✅ done |
-| **M7 display (frontend ✅, SSE server T12 ⏳)** | **CURRENT: next** |
-| M8–M13 | not started |
+| M7 display (frontend + SSE server T12) | ✅ done |
+| **M8 integration + demo (T14)** | **CURRENT: next** |
+| M9–M13 | not started |
 
 ## Merged to `main` (all tests passing)
 | Task | What | Merge commit |
@@ -45,10 +46,12 @@ Last updated: 2026-12-01. A fresh session should read **this file**, then `docs/
 | T18a | participant README (`starter_kit/README.md`) | `180d238` |
 | T10b | scheduler (`arena/scheduler.py`) + game worker (`arena/worker.py`); `Store.unclaim`; game-scoped `sweep(game_id=)` | `6a267bb` |
 | T11 | organiser checker (`arena/checker.py`): zip-safe import, snapshots (0444/0555, no symlinks followed), 2 sandboxed smoke games, paste-ready reports; CLI `import`/`check` | see git log |
+| T12 | SSE display server (`arena/server.py`, mirror state, bounded per-client queues, snapshot on resume/layout); `start` serves it (`--host/--port/--no-display`); scheduler `game_start.fen` = start position (PROTOCOL §5 clarified); 2 flaky Playwright tests hardened (5/5 under 4 CPU burners) | see git log |
 | T10d | admin CLI (`arena/cli.py`, `python -m arena`), `arena/config.py`; M6 kill-and-resume test | `a244389`, `8bb2643` |
 
-**Test status on `main` (after T11, 2026-12-01):**
-- Windows `python -m pytest -m "not docker" -q`: **803 passed, 67 skipped, 0 failed** (T11 added 24).
+**Test status on `main` (after T12, 2026-12-01):**
+- Windows `python -m pytest -m "not docker" -q`: **824 passed, 67 skipped, 0 failed**.
+- WSL `-m "not docker"`: **876 passed, 2 skipped** (Playwright isn't installed in WSL).
 - WSL `tests/integration/test_checker_docker.py`: 3 passed (greedy PASS, memory_hog FAIL crash/OOM, infinite_loop FAIL time_forfeit).
 - WSL `-m "not docker"`: **831 passed, 1 skipped**.
 - WSL `-m docker`: **43 passed** (includes a 4-team scheduler run on real containers and the pause-during-boot replay test).
@@ -107,16 +110,14 @@ Open: docker calls in the main loop are still synchronous (M4, partly addressed)
 - `arena/bench_timing.py` is the seed for T15 (M10).
 
 ## Next milestones (in order)
-1. **M7 (CURRENT):** T12 SSE server (`docs/briefs/T12.md`). Use `Scheduler.snapshot()` and a non-blocking `event_sink`; `start` should run the server alongside `console_sink`. It also hardens the two flaky Playwright tests.
-2. **M8:** T14 integration: `python -m arena demo --parallel 4`, `dryrun`, `export-kit` (no brief yet; see PLAN §3/§7).
-3. **M9** dry run with the 15 dummy bots (manifest in `tests/dummy_bots/manifest.json`); **M10** timing study T15 (extend `arena/bench_timing.py`: `bench-timing --levels 4,3,2`, `timing-report`); **M11** Linux/EC2 setup T21; **M12** anti-cheat T17; **M13** RUNBOOK + TIMING docs, final review, live 4-board demo.
+1. **M8 (CURRENT):** T14 integration: `python -m arena demo --parallel 4`, `dryrun`, `export-kit` (no brief yet; see PLAN §3/§7).
+2. **M9** dry run with the 15 dummy bots (manifest in `tests/dummy_bots/manifest.json`); **M10** timing study T15 (extend `arena/bench_timing.py`: `bench-timing --levels 4,3,2`, `timing-report`); **M11** Linux/EC2 setup T21; **M12** anti-cheat T17; **M13** RUNBOOK + TIMING docs, final review, live 4-board demo.
 
 ## Open decisions
 - None blocking. Approved deviations are already recorded: the memory-aware parallel clamp; supervisor as PID 1 with `--pids-limit=2` and no `--init`; `--ipc=none`; container boot excluded from the startup budget.
 
 ## Known issues
 - **The audit hook is a tripwire, not a boundary.** A bot that beats the static checker can reach any stdlib module via the import machinery and run native code in-process; only the container confines it. Documented in `starter_kit/harness/runner.py`'s header and in `docs/reports/T01b.md`.
-- **Flaky Playwright tests under heavy load:** `tests/frontend/test_display.py::test_en_passant_and_promotion` and `::test_reconnect_badge_and_recovery`. They pass on re-run; T12 is to harden them.
 - **The WSL `test_scaffold` gitignore test fails inside git worktrees** (Linux git can't read a Windows-path `.git` pointer). It passes in a normal checkout. Worktrees are no longer used.
 - The python-chess 1.11.2 import emits a DeprecationWarning under Python 3.14. This is upstream and harmless; the sandbox uses 3.12.
 - Old `arena-bot:<hash>` image tags accumulate after each harness change. They're harmless; never prune, remove by tag if needed.

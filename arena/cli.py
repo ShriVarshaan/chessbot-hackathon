@@ -5,7 +5,8 @@ commands go into the commands table and the runner applies them on its next tick
 as it starts, if it isn't running). That works whether the runner is up or down, and there is
 no network admin surface.
 
-    start [--parallel N] [--fresh]       start or resume (blocks); --fresh starts over
+    start [--parallel N] [--fresh]       start or resume (blocks); --fresh starts over;
+          [--host H] [--port P]         serves the live display (--no-display: don't)
     status [--json]                      phase, games, problems, standings
     pause [--now] | resume
     set-parallel N                       1..8, live
@@ -162,6 +163,32 @@ def _fresh(d: Path) -> str | None:
     return old_run
 
 
+def _tee(*sinks):
+    def sink(etype: str, data: dict) -> None:
+        for f in sinks:
+            f(etype, data)
+    return sink
+
+
+def _display(args, cfg):
+    from arena.server import DisplayServer
+    host = args.host or cfg["display"]["host"]
+    port = args.port if args.port is not None else cfg["display"]["port"]
+    return DisplayServer(None, host=host, port=port)
+
+
+def _serve(display, snapshot_fn) -> None:
+    """Start the live display; a busy port is a warning, never a reason to stop the event."""
+    display.snapshot_fn = snapshot_fn
+    try:
+        display.start()
+    except OSError as exc:
+        print(f"WARNING: live display not started on {display.host}:{display.port}: {exc}",
+              file=sys.stderr)
+        return
+    print(f"{_stamp()} live display: {display.url}", flush=True)
+
+
 def cmd_start(args, cfg) -> int:
     d = _results_dir(args, cfg)
     if not (d / "tournament.db").exists():
@@ -190,11 +217,13 @@ def _start_locked(args, cfg, d: Path) -> int:
     if args.parallel is not None:
         store.set_control(parallel=args.parallel)
     from arena.scheduler import DockerFactory, Scheduler
+    display = None if args.no_display else _display(args, cfg)
+    sink = console_sink if display is None else _tee(console_sink, display.sink)
     if args.unsafe_no_sandbox:
         print("WARNING: --unsafe-no-sandbox runs bots as plain processes on this machine. "
               "Development only; never with untrusted code.", file=sys.stderr)
         sched = Scheduler(store, t, cfg, transport_factory=_PlainFactory(),
-                          event_sink=console_sink, ncpu=os.cpu_count() or 2,
+                          event_sink=sink, ncpu=os.cpu_count() or 2,
                           sweeper=_no_sweep)
     else:
         from arena.sandbox import build
@@ -207,10 +236,16 @@ def _start_locked(args, cfg, d: Path) -> int:
         if old_run:
             sweep(old_run)                     # containers of the run --fresh replaced
         sched = Scheduler(store, t, cfg, transport_factory=DockerFactory(image),
-                          event_sink=console_sink)
+                          event_sink=sink)
     print(f"{_stamp()} {cfg['tournament']['name']}: {len(teams)} teams, run {sched.run_id[:8]}, "
           f"parallel {sched.parallel} (Ctrl+C stops; `start` again resumes)", flush=True)
-    sched.run()
+    if display is not None:
+        _serve(display, sched.snapshot)
+    try:
+        sched.run()
+    finally:
+        if display is not None:
+            display.stop()
     champ = t.champion()
     print(f"{_stamp()} " + (f"champion: {champ}" if champ else
                             "runner stopped; `python -m arena start` resumes"), flush=True)
@@ -381,6 +416,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--fresh", action="store_true",
                    help="start over keeping the teams (old results move to <results>/old-*)")
     p.add_argument("--unsafe-no-sandbox", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--host", help="display bind address (default [display] host; "
+                                  "0.0.0.0 = reachable from the LAN)")
+    p.add_argument("--port", type=int, help="display port (default [display] port)")
+    p.add_argument("--no-display", action="store_true", help="don't serve the live display")
     p.set_defaults(func=cmd_start)
 
     p = sub.add_parser("status", help="phase, games, problems, standings")

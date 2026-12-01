@@ -117,7 +117,7 @@ def events(results: Path, *kinds: str) -> list[tuple[str, dict]]:
 
 
 def start_cli(base_args: list[str]) -> subprocess.Popen:
-    return subprocess.Popen([sys.executable, "-m", "arena", *base_args, "start",
+    return subprocess.Popen([sys.executable, "-m", "arena", *base_args, "start", "--no-display",
                              "--unsafe-no-sandbox"], cwd=str(ROOT),
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 
@@ -137,7 +137,7 @@ def wait_until(cond, timeout: float, proc: subprocess.Popen | None = None) -> No
 def test_m6_kill_and_resume_matches_an_uninterrupted_run(tmp_path, capsys):
     # A: uninterrupted, in-process
     args_a, res_a = make_event(tmp_path / "a")
-    assert main(args_a + ["start", "--unsafe-no-sandbox"]) == 0
+    assert main(args_a + ["start", "--no-display", "--unsafe-no-sandbox"]) == 0
     capsys.readouterr()
     games_a = games_by_id(res_a)
     table_a, champ_a = final_tables(res_a, args_a[1])

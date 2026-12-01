@@ -148,13 +148,13 @@ def test_start_refuses_without_snapshots(env):
     store = Store(results)
     store._write("UPDATE teams SET snapshot=NULL WHERE team_id='ra'")
     with pytest.raises(SystemExit, match="no accepted submission for: ra"):
-        main(base + ["start", "--unsafe-no-sandbox"])
+        main(base + ["start", "--no-display", "--unsafe-no-sandbox"])
 
 
 @pytest.mark.slow
 def test_start_runs_to_a_champion_then_status_and_export(env, capsys, tmp_path):
     base, results = env
-    assert main(base + ["start", "--unsafe-no-sandbox", "--parallel", "2"]) == 0
+    assert main(base + ["start", "--no-display", "--unsafe-no-sandbox", "--parallel", "2"]) == 0
     out = capsys.readouterr().out
     assert "champion:" in out and "[slot 1]" in out and "[slot 2]" in out
     store = Store(results)
@@ -199,9 +199,9 @@ def test_a_second_start_on_a_live_results_dir_is_refused(env):
     base, results = env
     with RunnerLock(results):
         with pytest.raises(SystemExit, match="already running"):
-            main(base + ["start", "--unsafe-no-sandbox"])
+            main(base + ["start", "--no-display", "--unsafe-no-sandbox"])
         with pytest.raises(SystemExit, match="already running"):
-            main(base + ["start", "--fresh", "--unsafe-no-sandbox"])
+            main(base + ["start", "--fresh", "--no-display", "--unsafe-no-sandbox"])
     assert not [p for p in results.iterdir() if p.name.startswith("old-")]   # nothing moved
     lock = RunnerLock(results).acquire()          # released again: the next start may run
     lock.release()

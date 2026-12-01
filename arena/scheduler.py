@@ -331,7 +331,6 @@ class Scheduler:
             self._emit("turn", data)
         elif etype == "move":
             st["moves"].append(data.get("uci"))
-            st["fen"] = data.get("fen", st["fen"])
             st["clocks"] = data.get("clocks", st["clocks"])
             st["turn"] = None
             self._emit("move", data)
@@ -410,14 +409,11 @@ class Scheduler:
         slot = cpu - self.reserve
         token = uuid.uuid4().hex
         book = list(opening_moves(spec.opening_index))
-        board = chess.Board()
-        for uci in book:
-            board.push_uci(uci)
         clocks = {"white": spec.tc_white.base, "black": spec.tc_black.base}
         start = {"slot": slot, "game_id": gid, "stage": spec.stage.value, "round": spec.round,
                  "white": {"id": spec.white, "name": teams[spec.white].name},
                  "black": {"id": spec.black, "name": teams[spec.black].name},
-                 "fen": board.fen(), "moves": book, "clocks": clocks,
+                 "fen": chess.STARTING_FEN, "moves": book, "clocks": clocks,
                  "armageddon": spec.armageddon}
         job = WorkerJob(token=token, game_id=gid, slot=slot, cpu=cpu, run_id=self.run_id,
                         snapshots={"white": teams[spec.white].snapshot,

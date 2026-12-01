@@ -29,7 +29,28 @@ def start_mock(port, *args):
     p = subprocess.Popen([sys.executable, str(MOCK), "--port", str(port), *args],
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     p.stdout.readline()          # "mock feed on ..." once the socket is listening
+    wait_ready(port, p)
     return p
+
+
+def wait_ready(port, p, timeout=30.0):
+    """Readiness probe: /api/state answers (a loaded machine can be slow to serve)."""
+    import http.client
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if p.poll() is not None:
+            raise RuntimeError("mock feed exited early: %s" % p.stdout.read())
+        try:
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+            c.request("GET", "/api/state")
+            ok = c.getresponse().status == 200
+            c.close()
+            if ok:
+                return
+        except OSError:
+            pass
+        time.sleep(0.1)
+    raise RuntimeError("mock feed on port %d not ready after %.0f s" % (port, timeout))
 
 
 def stop(p):
@@ -60,7 +81,8 @@ def page(browser):
 
 def settle(page):
     """Wait until every piece transition has finished and captured pieces are gone."""
-    page.wait_for_function("document.getAnimations().length === 0 && !document.querySelector('.pc.cap')")
+    page.wait_for_function("document.getAnimations().length === 0 && !document.querySelector('.pc.cap')",
+                           timeout=30000)
 
 
 def script_server(tmp_path, events, parallel=1, speed="1", title="Chess Bot Arena"):
@@ -177,7 +199,7 @@ def test_en_passant_and_promotion(page, tmp_path):
     p, url = script_server(tmp_path, [gs("g1", ep), mv("e5d6", 0.8)])
     try:
         page.goto(url)
-        page.wait_for_selector('.pc[data-sq="d6"]', timeout=8000)
+        page.wait_for_selector('.pc[data-sq="d6"]', timeout=30000)
         settle(page)
         assert placement(page) == "4k3/8/3P4/8/8/8/8/4K3"
     finally:
@@ -185,7 +207,7 @@ def test_en_passant_and_promotion(page, tmp_path):
     p, url = script_server(tmp_path, [gs("g1", "4k3/P7/8/8/8/8/8/4K3 w - - 0 1"), mv("a7a8q", 0.8)])
     try:
         page.goto(url)
-        page.wait_for_selector('.pc[data-sq="a8"][data-piece="wQ"]', timeout=8000)
+        page.wait_for_selector('.pc[data-sq="a8"][data-piece="wQ"]', timeout=30000)
         settle(page)
         assert placement(page) == "Q3k3/8/8/8/8/8/8/4K3"
         assert page.locator('.pc[data-sq="a8"]').get_attribute("src").endswith("wQ.svg")
@@ -195,7 +217,7 @@ def test_en_passant_and_promotion(page, tmp_path):
     p, url = script_server(tmp_path, [gs("g1", "1r2k3/P7/8/8/8/8/8/4K3 w - - 0 1"), mv("a7b8n", 0.8)])
     try:
         page.goto(url)
-        page.wait_for_selector('.pc[data-sq="b8"][data-piece="wN"]', timeout=8000)
+        page.wait_for_selector('.pc[data-sq="b8"][data-piece="wN"]', timeout=30000)
         settle(page)
         assert placement(page) == "1N2k3/8/8/8/8/8/8/4K3"
         assert page.locator('.pc[data-sq="b8"]').get_attribute("src").endswith("wN.svg")
@@ -336,16 +358,16 @@ def test_reconnect_badge_and_recovery(page):
     p = start_mock(port, "--parallel", "2", "--speed", "3", "--seed", "1")
     try:
         page.goto("http://127.0.0.1:%d/" % port)
-        page.wait_for_selector(".card:not(.empty)", timeout=20000)
+        page.wait_for_selector(".card:not(.empty)", timeout=45000)
         assert not page.locator("#conn").is_visible()
     finally:
         stop(p)
-    page.wait_for_selector("#conn", state="visible", timeout=10000)
+    page.wait_for_selector("#conn", state="visible", timeout=30000)
     assert "reconnecting" in page.inner_text("#conn")
     p = start_mock(port, "--parallel", "3", "--speed", "3", "--seed", "2")
     try:
-        page.wait_for_selector("#conn", state="hidden", timeout=30000)
-        page.wait_for_function("document.querySelectorAll('.card').length === 3")   # rebuilt from snapshot
-        page.wait_for_selector(".card:not(.empty)", timeout=20000)
+        page.wait_for_selector("#conn", state="hidden", timeout=45000)
+        page.wait_for_function("document.querySelectorAll('.card').length === 3", timeout=30000)   # rebuilt from snapshot
+        page.wait_for_selector(".card:not(.empty)", timeout=45000)
     finally:
         stop(p)

@@ -3,10 +3,10 @@
 Last updated: 2026-12-01. A fresh session should read **this file**, then `docs/PLAN.md` (especially "Execution approach (revised 2026-12-01)" near the top), then `CLAUDE.md`, then `git log --oneline -30`. Nothing from earlier chats is needed.
 
 ## How work is done now
-- Native, in one session (main model Sonnet), one milestone at a time.
+- Native, in one session, one milestone at a time.
 - No implementation or reviewer subagents. Exceptions: one Opus subagent for the sandbox/referee security review, and Haiku subagents only for bulk mechanical work (e.g. generating test bots).
 - Run the tests after each milestone, then commit and push. One final review at the end.
-- Specs: the task briefs in `docs/briefs/` (where they exist) plus `docs/PROTOCOL.md` (v1.2) and `arena/models.py`. Implementation and review history for each task: `docs/reports/Txx.md`.
+- Specs: the task briefs in `docs/briefs/` (where they exist) plus `docs/PROTOCOL.md` (v1.3) and `arena/models.py`. Implementation and review history for each task: `docs/reports/Txx.md`.
 
 ## Status at a glance
 | Milestone | State |
@@ -16,8 +16,9 @@ Last updated: 2026-12-01. A fresh session should read **this file**, then `docs/
 | M3 rules engine (Swiss, standings, knockout) | ✅ done |
 | M4 starter kit | ✅ done except `export-kit` (comes with M8) |
 | M5 checker/security layers | static rules ✅, module-tamper rule ✅, audit hook hardened ✅; **T11 organiser checker command not started** |
-| M2 Docker sandbox | ✅ done (T07a merged `d2104eb`, T07b GO at N=4); the Opus security review is deferred to after M6, per PLAN |
-| **M6 runner** (store ✅, state machine ✅, scheduler T10b ⏳, CLI T10d ⏳) | **CURRENT: next is T10b** |
+| M2 Docker sandbox | ✅ done (T07a merged `d2104eb`, T07b GO at N=4) |
+| M6 runner (store, state machine, scheduler T10b, CLI T10d) | ✅ done (`6a267bb`, `a244389`, `8bb2643`) |
+| **Security review (Opus) of M2 + M6** | **CURRENT: the one allowed Opus subagent; then fix findings** |
 | M7 display (frontend ✅, SSE server T12 ⏳) | partly done |
 | M8–M13 | not started |
 
@@ -41,28 +42,57 @@ Last updated: 2026-12-01. A fresh session should read **this file**, then `docs/
 | T07a | Docker sandbox: Dockerfile, `build.py`/`ensure_image`, `DockerTransport`, `sweep`, `CpuSlots`/`clamp_parallel`, containment tests; security fix round complete | `d2104eb` |
 | T07b | SIGCONT wake constant (`GameConfig.wake_allowance` 0.5 ms, PROTOCOL 1.3); `arena/bench_timing.py` + timer bot; record `docs/spikes/T07b-timing.md` | `807a506` + docs |
 | T18a | participant README (`starter_kit/README.md`) | `180d238` |
+| T10b | scheduler (`arena/scheduler.py`) + game worker (`arena/worker.py`); `Store.unclaim`; game-scoped `sweep(game_id=)` | `6a267bb` |
+| T10d | admin CLI (`arena/cli.py`, `python -m arena`), `arena/config.py`; M6 kill-and-resume test | `a244389`, `8bb2643` |
 
-**Test status on `main` (M2 close, 2026-12-01):**
-- Windows `python -m pytest -m "not docker" -q`: **733 passed, 63 skipped, 0 failed** (the skips are POSIX-only tests that run in WSL).
-- WSL `-m "not docker"`: **782 passed, 1 skipped** (Playwright isn't installed in the WSL venv).
-- WSL `-m docker`: **41 passed**, run green 3× in a row at the T07a merge and again after the wake-constant change.
+**Test status on `main` (M6 close, 2026-12-01):**
+- Windows `python -m pytest -m "not docker" -q`: **766 passed, 64 skipped, 0 failed** (+2 rerun/void tests added after; those pass on both platforms).
+- WSL `-m "not docker"`: **816 passed, 1 skipped**.
+- WSL `-m docker`: **42 passed** (includes the 4-team scheduler run on real containers).
 - `docker ps -a --filter label=arena.managed=1` is empty after every run.
 
-**Unmerged branches:** none (`task/T07a-sandbox` was merged and deleted).
+**Unmerged branches:** none locally. `origin/task/T07a-sandbox` still exists on GitHub (already merged); delete it only if the owner asks.
 
-## Last completed milestone: M2 (Docker sandbox)
-- **T07a** was merged as `d2104eb`. The last fix-round items were: setuid/setgid bits stripped in the image (`chmod a-s`); a plain `pip install --no-cache-dir` (the BuildKit cache mount is gone); and a test allowing `/dev/mqueue`, which Docker keeps even with `--ipc=none`, while still asserting `/dev/shm` is absent. Kill/rm by the nonce-verified container ID and the confirmed-only `sweep()` were already in `d7fc910`. Full history: `docs/reports/T07a.md`.
-- **T07b: GO at N=4** (`docs/spikes/T07b-timing.md`). On AC with Best performance at N=4, the overcharge beyond the bot's own work is median 1.6 ms, p99 ≤6.5 ms, max 12 ms. Overhead is median ~4 ms. Slot spread is 1.14–1.17× (CV 5–6 %), and N=4 runs no slower than N=1. On battery, compute takes ~1.9× longer, so the RUNBOOK must require AC with "Best performance". Pace must stay ≥0.25 s.
-- `GameConfig.wake_allowance = 0.0005` makes allowance = `min(cap, median ping + wake)`. This is PROTOCOL v1.3, with `[time] wake_allowance` in `arena.toml`. A harness change means rebuilding the image (`python -m arena.sandbox.build` in WSL); `ensure_image()` refuses or rebuilds a stale one.
-- `arena/bench_timing.py` (`python -m arena.bench_timing --levels 1,4`, WSL only) is the seed for T15 (M10). It writes JSON to `results/bench/`.
+## Last completed milestone: M6 (tournament runner)
+- **T10b scheduler** (`arena/scheduler.py`, `arena/worker.py`), following `docs/briefs/T10b.md`:
+  - a single-threaded main loop: commands → reap workers → `advance()` → start games → status
+  - one `spawn` worker process per game on CPU slot `1 + i`; workers never touch the store (they send events and the outcome over a queue)
+  - aborted → `mark_aborted` (retry, then `needs_admin`, which pauses the tournament with a message); a worker that dies silently = aborted ("worker crashed")
+  - a `TournamentError` (unpairable) pauses with the message in a `status` event
+  - a CPU is released only after the worker exits and its containers are confirmed gone; otherwise a game-scoped `sweep`, and if that fails the CPU is quarantined and the sweep retried each tick
+  - PROTOCOL §5 events plus `snapshot()` for T12
+  - audit events in the store: `runner_start`, `game_started` (cpu, parallel, running), `slot_released`
+- **Rulings (T10b):**
+  - `pause_now` and shutdown use the new `Store.unclaim` (running → queued, **no retry spent**)
+  - worker `game_end` events are dropped; the scheduler emits `game_end` only after the result is durable (aborted games show `aborted, will be replayed`)
+  - lowering N lets surplus slots drain; a new game always takes the lowest free CPU within `1..N`
+  - a team with no snapshot → aborted, then needs_admin with a message
+- **T10d CLI** (`arena/cli.py`; no brief existed, scoped from PLAN §2.7):
+  - commands: `start [--parallel N] [--fresh]`, `status [--json]`, `pause [--now]`, `resume`, `set-parallel N`, `rerun GAME [--force]`, `dq TEAM --reason R [--void]`, `export [--out]`
+  - admin commands are written to the store's commands table and wait up to `--wait` (3 s) for the runner's answer; if the runner is down they stay queued and apply when it starts
+  - `--fresh` = start over keeping the teams; the old DB/PGNs/JSON move to `<results>/old-<time>/`, and nothing is deleted
+  - hidden `--unsafe-no-sandbox` runs bots as plain processes (dev and tests only; prints a warning)
+  - `import`/`check` come with T11; `demo`/`dryrun`/`export-kit` with T14
+  - `arena/config.py` loads and validates `arena.toml`
+- **M6 verification** (`tests/integration/test_m6_runner.py`, 15 deterministic bots):
+  - a hard kill of the runner process mid-round 2 then a restart gives **exactly** the uninterrupted run's games, standings and champion
+  - live `set-parallel` 4→2→6
+  - no start above N, and no CPU double-booked, checked from the audit events
+- **Scheduler unit tests:** full run, resume, parallel changes, pause/resume/pause_now, injected infra fault → needs_admin, killed worker, DQ forfeit, unpairable round, rerun, dq --void, bad commands, a broken sink, quarantine.
+- **Docker integration** (`tests/integration/test_scheduler_docker.py`): 4 teams on 2 slots with real containers, CPUs {1,2}, nothing left behind.
+
+## Previously: M2 (Docker sandbox)
+- **T07a** was merged as `d2104eb`. Fix-round completion: setuid/setgid bits stripped, a plain `pip install --no-cache-dir`, and a test allowing `/dev/mqueue` while asserting `/dev/shm` is absent. Full history: `docs/reports/T07a.md`.
+- **T07b: GO at N=4** (`docs/spikes/T07b-timing.md`). On AC with Best performance at N=4, the overcharge beyond the bot's own work is median 1.6 ms, p99 ≤6.5 ms, max 12 ms. Slot spread is 1.14–1.17×. On battery, compute takes ~1.9× longer, so the RUNBOOK must require AC with "Best performance". Pace must stay ≥0.25 s.
+- `GameConfig.wake_allowance = 0.0005` (PROTOCOL v1.3). A harness change means rebuilding the image (`python -m arena.sandbox.build` in WSL); `ensure_image()` refuses or rebuilds a stale one.
+- `arena/bench_timing.py` is the seed for T15 (M10).
 
 ## Next milestones (in order)
-1. **M6 runner (CURRENT):** T10b scheduler (`docs/briefs/T10b.md`; uses `DockerTransport`/`CpuSlots`/`sweep`/`ensure_image` from T07a; **must check `transport.removed` before `CpuSlots.release`**; only the main process writes to the store), then T10d admin CLI (no brief yet: argparse wiring for `start`/`status`/`pause [--now]`/`resume`/`set-parallel`/`rerun [--force]`/`dq [--void]`/`import`/`check`/`export`, through the store's commands table).
-2. **M5 rest:** T11 organiser checker `arena import`/`arena check` (`docs/briefs/T11.md`).
-3. **M7:** T12 SSE server (`docs/briefs/T12.md`). It also hardens the two flaky Playwright tests.
+1. **Security review (CURRENT, the one allowed Opus subagent):** T07a fix-round completion plus the scheduler's container lifecycle and cleanup (`arena/scheduler.py`, `arena/worker.py`, `sweep(game_id=)`, quarantine, `pause_now`/DQ/shutdown kills). Record it in `docs/reports/security-M2-M6.md`, fix the findings, then re-run all three suites and push.
+2. **M5 rest:** T11 organiser checker `arena import`/`arena check` (`docs/briefs/T11.md`). It registers teams with `Tournament.register` + `store.set_snapshot`; add the subcommands to `arena/cli.py`.
+3. **M7:** T12 SSE server (`docs/briefs/T12.md`). Use `Scheduler.snapshot()` and a non-blocking `event_sink`; `start` should run the server alongside `console_sink`. It also hardens the two flaky Playwright tests.
 4. **M8:** T14 integration: `python -m arena demo --parallel 4`, `dryrun`, `export-kit` (no brief yet; see PLAN §3/§7).
-5. **M9** dry run with the 15 dummy bots (manifest in `tests/dummy_bots/manifest.json`; contained bots are asserted by side effects); **M10** timing study T15 (`bench-timing --levels 4,3,2`, `timing-report`); **M11** Linux/EC2 setup T21; **M12** anti-cheat T17 (Stockfish match rate + code similarity); **M13** RUNBOOK + TIMING docs, final review, live 4-board demo.
-6. **Security review (the one allowed Opus subagent):** after M2 and M6, review the T07a fix-round completion and the scheduler's container lifecycle and cleanup.
+5. **M9** dry run with the 15 dummy bots (manifest in `tests/dummy_bots/manifest.json`); **M10** timing study T15 (extend `arena/bench_timing.py`: `bench-timing --levels 4,3,2`, `timing-report`); **M11** Linux/EC2 setup T21; **M12** anti-cheat T17; **M13** RUNBOOK + TIMING docs, final review, live 4-board demo.
 
 ## Open decisions
 - None blocking. Approved deviations are already recorded: the memory-aware parallel clamp; supervisor as PID 1 with `--pids-limit=2` and no `--init`; `--ipc=none`; container boot excluded from the startup budget.

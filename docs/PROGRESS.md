@@ -18,7 +18,8 @@ Last updated: 2026-12-01. A fresh session should read **this file**, then `docs/
 | M5 checker/security layers | static rules ✅, module-tamper rule ✅, audit hook hardened ✅; **T11 organiser checker command not started** |
 | M2 Docker sandbox | ✅ done (T07a merged `d2104eb`, T07b GO at N=4) |
 | M6 runner (store, state machine, scheduler T10b, CLI T10d) | ✅ done (`6a267bb`, `a244389`, `8bb2643`) |
-| **Security review (Opus) of M2 + M6** | **CURRENT: the one allowed Opus subagent; then fix findings** |
+| Security review (Opus) of M2 + M6 | ✅ done: With fixes → all fixed (`5696873`); record `docs/reports/security-M2-M6.md` |
+| **M5 rest: T11 organiser checker** | **CURRENT: next** |
 | M7 display (frontend ✅, SSE server T12 ⏳) | partly done |
 | M8–M13 | not started |
 
@@ -45,13 +46,29 @@ Last updated: 2026-12-01. A fresh session should read **this file**, then `docs/
 | T10b | scheduler (`arena/scheduler.py`) + game worker (`arena/worker.py`); `Store.unclaim`; game-scoped `sweep(game_id=)` | `6a267bb` |
 | T10d | admin CLI (`arena/cli.py`, `python -m arena`), `arena/config.py`; M6 kill-and-resume test | `a244389`, `8bb2643` |
 
-**Test status on `main` (M6 close, 2026-12-01):**
-- Windows `python -m pytest -m "not docker" -q`: **766 passed, 64 skipped, 0 failed** (+2 rerun/void tests added after; those pass on both platforms).
-- WSL `-m "not docker"`: **816 passed, 1 skipped**.
-- WSL `-m docker`: **42 passed** (includes the 4-team scheduler run on real containers).
+**Test status on `main` (after the security fixes, `5696873`, 2026-12-01):**
+- Windows `python -m pytest -m "not docker" -q`: **779 passed, 66 skipped, 0 failed**.
+- WSL `-m "not docker"`: **831 passed, 1 skipped**.
+- WSL `-m docker`: **43 passed** (includes a 4-team scheduler run on real containers and the pause-during-boot replay test).
+- Run the suites **one at a time**: running them back to back in one command once ran the laptop out of memory (Docker Desktop's VM holds ~8 GB).
 - `docker ps -a --filter label=arena.managed=1` is empty after every run.
 
 **Unmerged branches:** none locally. `origin/task/T07a-sandbox` still exists on GitHub (already merged); delete it only if the owner asks.
+
+## Security review of M2 + M6 (done)
+`docs/reports/security-M2-M6.md` holds the full table. The verdict was With fixes: no Critical findings and no bot-exploitable containment break. All 4 Important findings and the Minors were fixed in `5696873`:
+- **runner lock:** `arena/runlock.py`, `<results>/runner.lock`; a second `start` or `--fresh` on a live dir is refused
+- **one queue per worker**, discarded after a kill
+- **container names carry the nonce:** a replay never collides with a leftover
+- **CPU quarantine:** after any non-clean end the CPU is quarantined until a game-scoped sweep ≥10 s (`settle`) later is clean, retried every 5 s; shutdown waits 2 s and then sweeps the run
+- **`sweep()`** raises if anything is left under the filter
+- **workers:** they exit when the runner dies (parent watcher) and ignore SIGINT; the runner also handles SIGHUP
+- **per-game watchdog**
+- **record errors** requeue the game and pause the tournament
+- **untrusted text:** one-line console output, a CSV formula guard, team names printable and ≤40 characters
+- **image:** the runner uses `arena-bot:<hash>`
+
+Open: docker calls in the main loop are still synchronous (M4, partly addressed). For T11: normalise snapshot modes (`a+rX`) and never follow symlinks when importing.
 
 ## Last completed milestone: M6 (tournament runner)
 - **T10b scheduler** (`arena/scheduler.py`, `arena/worker.py`), following `docs/briefs/T10b.md`:
@@ -88,11 +105,10 @@ Last updated: 2026-12-01. A fresh session should read **this file**, then `docs/
 - `arena/bench_timing.py` is the seed for T15 (M10).
 
 ## Next milestones (in order)
-1. **Security review (CURRENT, the one allowed Opus subagent):** T07a fix-round completion plus the scheduler's container lifecycle and cleanup (`arena/scheduler.py`, `arena/worker.py`, `sweep(game_id=)`, quarantine, `pause_now`/DQ/shutdown kills). Record it in `docs/reports/security-M2-M6.md`, fix the findings, then re-run all three suites and push.
-2. **M5 rest:** T11 organiser checker `arena import`/`arena check` (`docs/briefs/T11.md`). It registers teams with `Tournament.register` + `store.set_snapshot`; add the subcommands to `arena/cli.py`.
-3. **M7:** T12 SSE server (`docs/briefs/T12.md`). Use `Scheduler.snapshot()` and a non-blocking `event_sink`; `start` should run the server alongside `console_sink`. It also hardens the two flaky Playwright tests.
-4. **M8:** T14 integration: `python -m arena demo --parallel 4`, `dryrun`, `export-kit` (no brief yet; see PLAN §3/§7).
-5. **M9** dry run with the 15 dummy bots (manifest in `tests/dummy_bots/manifest.json`); **M10** timing study T15 (extend `arena/bench_timing.py`: `bench-timing --levels 4,3,2`, `timing-report`); **M11** Linux/EC2 setup T21; **M12** anti-cheat T17; **M13** RUNBOOK + TIMING docs, final review, live 4-board demo.
+1. **M5 rest (CURRENT):** T11 organiser checker `arena import`/`arena check` (`docs/briefs/T11.md`). It registers teams with `Tournament.register` + `store.set_snapshot`; add the subcommands to `arena/cli.py`. The import copy must normalise modes (`chmod -R a+rX`) and must not follow symlinks (security review notes).
+2. **M7:** T12 SSE server (`docs/briefs/T12.md`). Use `Scheduler.snapshot()` and a non-blocking `event_sink`; `start` should run the server alongside `console_sink`. It also hardens the two flaky Playwright tests.
+3. **M8:** T14 integration: `python -m arena demo --parallel 4`, `dryrun`, `export-kit` (no brief yet; see PLAN §3/§7).
+4. **M9** dry run with the 15 dummy bots (manifest in `tests/dummy_bots/manifest.json`); **M10** timing study T15 (extend `arena/bench_timing.py`: `bench-timing --levels 4,3,2`, `timing-report`); **M11** Linux/EC2 setup T21; **M12** anti-cheat T17; **M13** RUNBOOK + TIMING docs, final review, live 4-board demo.
 
 ## Open decisions
 - None blocking. Approved deviations are already recorded: the memory-aware parallel clamp; supervisor as PID 1 with `--pids-limit=2` and no `--init`; `--ipc=none`; container boot excluded from the startup budget.

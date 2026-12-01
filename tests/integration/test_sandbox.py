@@ -183,9 +183,19 @@ def test_game_scoped_sweep_requires_the_run():
 
 
 @posix_only
-def test_sweep_reports_only_confirmed_removals(tmp_path):
-    docker, _ = fake_docker(tmp_path, ps=["c1 arena-a-w\nc2 arena-b-w\n", "c2\n"])
-    assert sweep(docker_cmd=docker) == ["arena-a-w"]           # c2 is still there
+def test_sweep_raises_when_anything_is_left_under_the_filter(tmp_path):
+    # rm failed for c2 (e.g. "removal already in progress"): never report the sweep as clean
+    docker, _ = fake_docker(tmp_path, ps=["c1 arena-a-w\nc2 arena-b-w\n", "c2 arena-b-w\n"])
+    with pytest.raises(InfraError, match="arena-b-w"):
+        sweep(docker_cmd=docker)
+
+
+@posix_only
+def test_sweep_raises_when_a_container_appeared_after_the_first_listing(tmp_path):
+    # an in-flight `docker run` created it between the listing and the confirmation
+    docker, _ = fake_docker(tmp_path, ps=["c1 arena-a-w\n", "c9 arena-late-w\n"])
+    with pytest.raises(InfraError, match="arena-late-w"):
+        sweep(docker_cmd=docker)
 
 
 @posix_only
@@ -248,7 +258,8 @@ def test_run_args_carry_every_sandbox_flag(tmp_path):
     assert ("--user", "10001:10001") in pairs
     assert ("--ulimit", "nofile=64:64") in pairs
     assert ("-v", f"{os.path.abspath(tmp_path)}:/bot:ro") in pairs
-    assert ("--name", "arena-01234567-S1-P2-G1-w") in pairs
+    # the name carries the attempt's nonce, so a replay never collides with a leftover
+    assert ("--name", f"arena-01234567-S1-P2-G1-w-{t.nonce[:8]}") in pairs
     assert "--cpuset-cpus=3" in argv
     for label in ("arena.managed=1", "arena.run=0123456789abcdef", "arena.game=S1-P2-G1",
                   "arena.color=w"):
@@ -933,21 +944,24 @@ def test_snapshot_the_bot_user_cannot_read_aborts_instead_of_scoring(image, snap
 
 
 @needs_docker
-def test_stale_container_with_our_name_aborts_and_is_left_alone(image, snap):
-    """A leftover (already started) arena container holding our name makes `docker run` fail
-    (name conflict). The stale one must not be mistaken for ours: abort, don't score, and don't
-    remove a container this transport didn't create (sweep() owns that)."""
-    name = container_name(RUN, "stale", "white")
+def test_leftover_of_an_earlier_attempt_never_blocks_a_replay_and_is_left_alone(image, snap):
+    """A leftover arena container of the same game (an earlier attempt whose `docker run` was
+    still in flight when its worker died) has the same labels but another nonce. Names carry
+    the nonce, so the replay starts normally; the leftover is never mistaken for ours and is
+    not removed by this transport (the scheduler's game-scoped sweep owns that)."""
+    name = container_name(RUN, "stale", "white") + "-0ldattmp"
     made = dk("run", "-d", "--name", name, "--label", "arena.managed=1", "--label",
-              f"arena.run={RUN}", "--network=none", "--entrypoint", "python", IMAGE, "-c", "pass")
+              f"arena.run={RUN}", "--label", "arena.game=stale", "--network=none",
+              "--entrypoint", "python", IMAGE, "-c", "pass")
     assert made.returncode == 0, made.stderr
     try:
         assert wait_stopped(name)
         w = make_tr(snap, "legal", "stale", "white")
         b = make_tr(snap, "legal", "stale", "black")
+        assert w.name.startswith(container_name(RUN, "stale", "white") + "-") and w.name != name
         out = play_game(w, b, GameConfig(**FAST))
-        assert out.termination == G.ABORTED and "already in use" in out.detail, out.detail
-        assert w.removed and exists(name)              # ours is gone; the stranger survives
+        assert out.termination != G.ABORTED, out.detail
+        assert w.removed and exists(name)              # ours is gone; the leftover survives
         assert_gone(b)
     finally:
         dk("rm", "-f", name)
@@ -1071,7 +1085,7 @@ def test_sweep_removes_a_leaked_container(image, snap):
 @needs_docker
 def test_sweep_never_touches_unlabelled_containers(image, snap):
     bystander = f"t07a-bystander-{uuid.uuid4().hex[:8]}"
-    started = dk("run", "-d", "--name", bystander, "python:3.12-slim", "sleep", "30")
+    started = dk("run", "-d", "--rm", "--name", bystander, "python:3.12-slim", "sleep", "30")
     assert started.returncode == 0, started.stderr
     leak = make_tr(snap, "legal", "leak2", "b", run_id=RUN + "leak2")
     try:

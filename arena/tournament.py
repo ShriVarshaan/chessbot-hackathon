@@ -96,6 +96,10 @@ class Tournament:
                     raise TournamentError(f"bad team_id {tid!r}: use [a-z0-9-], 1-32 chars")
                 if not name or not name.strip():
                     raise TournamentError(f"team {tid} has an empty name")
+                if len(name) > 40 or not name.isprintable():
+                    raise TournamentError(
+                        f"team {tid}: name must be at most 40 printable characters "
+                        f"(no newlines or control codes)")
             existing = {t.team_id: t for t in self.store.teams()}
             new_ids = sorted(i for i in ids if i not in existing)
             if new_ids and self.phase() != "setup":

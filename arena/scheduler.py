@@ -15,10 +15,17 @@ Commands (`store.enqueue_command(name, args)`; T10d's CLI writes these):
     rerun {"game_id": str, "force": bool}
     dq {"team_id": str, "reason": str, "void": bool}
 
-CPU slots: slot i uses vCPU `reserve + i` (vCPU 0 stays with the host). A CPU is reused only
-after its worker has exited and the game's containers are confirmed gone: the worker reports
-`cleanup_ok`, and otherwise the scheduler sweeps the game's labels first. If that sweep fails,
-the CPU stays quarantined and the sweep is retried every tick.
+CPU slots: slot i uses vCPU `reserve + i` (vCPU 0 stays with the host). A CPU is reused at
+once only after a clean finish (the worker exited normally and both containers were confirmed
+gone). After anything else (aborted game, crashed or killed worker, watchdog) the CPU is
+quarantined: a `docker run` the dead worker had in flight can still create its container a
+moment later, so the CPU is released only after a game-scoped sweep, run at least `settle`
+seconds after the stop, confirms nothing is left (retried every 5 s while Docker fails).
+
+Each worker gets its OWN queue: killing a worker mid-write can only corrupt that worker's
+channel, which is then thrown away (a shared queue would wedge every other game).
+
+Run at most one runner per results dir: `python -m arena start` holds a lock for that.
 """
 from __future__ import annotations
 
@@ -45,6 +52,9 @@ from harness.openings import opening_moves
 from harness.transport import InfraError
 
 POLL = 0.2               # seconds between ticks
+SETTLE = 10.0            # seconds after a stop before the confirming sweep frees the CPU
+SWEEP_RETRY = 5.0        # seconds between sweep attempts while Docker fails
+SHUTDOWN_SETTLE = 2.0    # seconds shutdown waits before its final run-wide sweep
 JOIN_TIMEOUT = 5.0       # seconds to wait for a worker that already sent its outcome
 DEAD_TICKS = 2           # ticks a dead worker may stay silent before it counts as crashed
 ABORTED_DETAIL = "aborted, will be replayed"
@@ -78,6 +88,8 @@ class _Running:
     token: str
     proc: multiprocessing.process.BaseProcess
     state: dict                      # SlotState for the display
+    q: object = None                 # this worker's own multiprocessing.Queue
+    deadline: float = float("inf")   # watchdog: abort the game if still running after this
     outcome: dict | None = None
     dead_ticks: int = 0
 
@@ -88,7 +100,8 @@ class Scheduler:
                  event_sink: Callable[[str, dict], None] | None = None,
                  now: Callable[[], float] = time.monotonic, *,
                  ncpu: int | None = None, mem_total: int | None = None,
-                 sweeper: Callable | None = None, reserve: int = 1, poll: float = POLL):
+                 sweeper: Callable | None = None, reserve: int = 1, poll: float = POLL,
+                 settle: float = SETTLE):
         self.store = store
         self.t = tournament
         self.cfg = cfg
@@ -96,6 +109,7 @@ class Scheduler:
         self.sink = event_sink
         self.now = now
         self.poll = poll
+        self.settle = settle
         self.sweeper = sweeper or _docker_sweeper
         if ncpu is None:                       # the real machine: ask the Docker engine
             ncpu = available_cpus()
@@ -115,10 +129,10 @@ class Scheduler:
         if warn:
             self.message = warn
         self.running: dict[str, _Running] = {}
-        self.quarantine: dict[int, str] = {}   # cpu -> game whose containers aren't confirmed gone
+        # cpu -> (game whose containers aren't confirmed gone, earliest time to sweep)
+        self.quarantine: dict[int, tuple[str, float]] = {}
         self.start_log: list[tuple[str, int, int, int]] = []   # (game, cpu, parallel, running)
         self._ctx = multiprocessing.get_context("spawn")
-        self._q = self._ctx.Queue()
         self._stop = threading.Event()
         self._last_status: dict | None = None
         self._names: dict[str, str] = {}
@@ -174,12 +188,23 @@ class Scheduler:
         self._emit_status()
 
     def shutdown(self) -> None:
-        """Stop every worker; their games go back to the queue for the next start."""
+        """Stop every worker; their games go back to the queue for the next start. Then, after
+        a short settle (a dead worker's in-flight `docker run` may still create a container),
+        sweep the whole run once more."""
+        killed = False
         for gid in list(self.running):
             r = self.running[gid]
             self._kill_worker(r)
             self.store.unclaim(gid)
             self._emit_game_end(r, None, "aborted", "runner stopped, will be replayed")
+            killed = True
+        if killed or self.quarantine:
+            time.sleep(min(SHUTDOWN_SETTLE, self.settle))
+            try:
+                self.sweeper(self.run_id)
+                self.quarantine.clear()
+            except InfraError as exc:
+                self.store.log_event("sweep_failed", {"run_id": self.run_id, "error": str(exc)})
         self._emit_status()
 
     def snapshot(self) -> dict:
@@ -264,20 +289,21 @@ class Scheduler:
 
     # ------------------------------------------------------------------ workers
     def _reap(self) -> None:
-        for _ in range(_MAX_MESSAGES):
-            try:
-                kind, token, data = self._q.get_nowait()
-            except queue_mod.Empty:
-                break
-            r = next((r for r in self.running.values() if r.token == token), None)
-            if r is None:
-                continue                       # from a worker we already gave up on
-            if kind == "event":
-                self._on_worker_event(r, data)
-            elif kind == "outcome":
-                r.outcome = data
         for gid in list(self.running):
             r = self.running[gid]
+            for _ in range(_MAX_MESSAGES):
+                try:
+                    kind, token, data = r.q.get_nowait()
+                except queue_mod.Empty:
+                    break
+                except (OSError, EOFError, ValueError):
+                    break                      # a broken channel: the liveness check decides
+                if token != r.token:
+                    continue
+                if kind == "event":
+                    self._on_worker_event(r, data)
+                elif kind == "outcome":
+                    r.outcome = data
             if r.outcome is not None:
                 r.proc.join(JOIN_TIMEOUT)
                 if r.proc.is_alive():
@@ -290,6 +316,11 @@ class Scheduler:
                     self._finish(r, {"result": None, "termination": "aborted",
                                      "detail": f"worker crashed (exit code {code})",
                                      "cleanup_ok": False})
+            elif self.now() > r.deadline:
+                self._terminate(r.proc)
+                self._finish(r, {"result": None, "termination": "aborted",
+                                 "detail": "watchdog: the game ran far longer than its clocks "
+                                           "allow; worker stopped", "cleanup_ok": False})
 
     def _on_worker_event(self, r: _Running, data: dict) -> None:
         etype = data.pop("type", None)
@@ -310,11 +341,11 @@ class Scheduler:
         """Record a finished game (main process only), then free its slot."""
         gid = r.spec.game_id
         del self.running[gid]
-        clean = bool(out.get("cleanup_ok", False))
-        if not clean:
-            self._sweep_game(r.cpu, gid)
-        if r.cpu not in self.quarantine:
-            self._release(r.cpu, r.spec.game_id)
+        self._close_channel(r)
+        if out.get("cleanup_ok") and out.get("termination") != "aborted":
+            self._release(r.cpu, gid)
+        else:
+            self._quarantine(r.cpu, gid)
         try:
             if out["termination"] == "aborted":
                 status = self.store.mark_aborted(gid, out.get("detail", "")[:500],
@@ -334,8 +365,10 @@ class Scheduler:
             self._emit_game_end(r, res.result, res.termination.value, res.detail)
             self._emit_tables()
         except (StoreError, TournamentError, ValueError, KeyError) as exc:
-            # e.g. the game was forfeited by a DQ while its outcome was in flight
             self.store.log_event("record_error", {"game_id": gid, "error": str(exc)})
+            if self.store.unclaim(gid):        # never leave it "running" with no worker
+                self._pause(f"could not record game {gid} ({str(exc)[:200]}); it was put back "
+                            f"in the queue; check the logs, then resume")
 
     def _detail_json(self, r: _Running, out: dict) -> dict:
         return {"game_id": r.spec.game_id, "cpu": r.cpu, "slot": r.slot,
@@ -390,21 +423,24 @@ class Scheduler:
                         snapshots={"white": teams[spec.white].snapshot,
                                    "black": teams[spec.black].snapshot},
                         game_cfg=self._game_cfg(spec, book, teams), factory=self.factory)
-        proc = self._ctx.Process(target=run_worker, args=(job, self._q),
+        q = self._ctx.Queue()
+        proc = self._ctx.Process(target=run_worker, args=(job, q),
                                  name=f"arena-game-{gid}", daemon=True)
         state = {**start, "moves": list(book), "clocks": dict(clocks), "turn": None}
-        self.running[gid] = _Running(spec, cpu, slot, token, proc, state)
+        self.running[gid] = _Running(spec, cpu, slot, token, proc, state, q,
+                                     self.now() + self._watchdog_limit(job.game_cfg))
         try:
             proc.start()
         except OSError as exc:
-            del self.running[gid]
+            self._close_channel(self.running.pop(gid))
             self._release(cpu, gid)
             self.store.mark_aborted(gid, f"cannot start worker: {exc}", self.max_retries)
             return
         self.start_log.append((gid, cpu, self.parallel, len(self.running)))
         self.store.log_event("game_started", {"game_id": gid, "cpu": cpu,
                                               "parallel": self.parallel,
-                                              "running": len(self.running)})
+                                              "running": len(self.running),
+                                              "worker_pid": proc.pid})
         self._emit("game_start", start)
 
     def _game_cfg(self, spec: GameSpec, book: list[str], teams: dict) -> dict:
@@ -421,13 +457,34 @@ class Scheduler:
                 kw[key] = tm[key]
         return kw
 
+    @staticmethod
+    def _watchdog_limit(game_cfg: dict) -> float:
+        """Generous wall-clock bound for one game: boot, imports, pings, both full clocks."""
+        plies = game_cfg.get("ply_cap", 150)
+        pace = game_cfg.get("pace", 0.25)
+        inc = max(game_cfg.get("white_inc", 0.5), game_cfg.get("black_inc", 0.5))
+        return (2 * 60.0 + 2 * game_cfg.get("startup_timeout", 10.0)
+                + 2 * game_cfg.get("ping_count", 10) * (pace + 0.1)
+                + game_cfg.get("white_base", 30.0) + game_cfg.get("black_base", 30.0)
+                + plies * (inc + pace + 0.1) + 60.0)
+
     def _kill_worker(self, r: _Running) -> None:
-        """Stop a running game's worker, sweep its containers, free its CPU."""
+        """Stop a running game's worker; its CPU stays quarantined until a sweep confirms it."""
         self._terminate(r.proc)
         self.running.pop(r.spec.game_id, None)
-        self._sweep_game(r.cpu, r.spec.game_id)
-        if r.cpu not in self.quarantine:
-            self._release(r.cpu, r.spec.game_id)
+        self._close_channel(r)
+        self._quarantine(r.cpu, r.spec.game_id)
+
+    @staticmethod
+    def _close_channel(r: _Running) -> None:
+        """Throw a worker's queue away (it may hold a half-written message if killed)."""
+        if r.q is None:
+            return
+        try:
+            r.q.cancel_join_thread()
+            r.q.close()
+        except (OSError, ValueError):
+            pass
 
     def _release(self, cpu: int, game_id: str) -> None:
         self.slots.release(cpu)
@@ -442,19 +499,26 @@ class Scheduler:
             proc.kill()
             proc.join(3.0)
 
-    def _sweep_game(self, cpu: int, game_id: str) -> None:
+    def _quarantine(self, cpu: int, game_id: str) -> None:
+        self.quarantine[cpu] = (game_id, self.now() + self.settle)
+        self._retry_quarantine()               # settle 0 (tests): sweep and free at once
+
+    def _sweep_game(self, cpu: int, game_id: str) -> bool:
         try:
             self.sweeper(self.run_id, game_id=game_id)
-            self.quarantine.pop(cpu, None)
+            return True
         except InfraError as exc:
-            self.quarantine[cpu] = game_id
+            self.quarantine[cpu] = (game_id, self.now() + SWEEP_RETRY)
             self.store.log_event("sweep_failed", {"game_id": game_id, "cpu": cpu,
                                                   "error": str(exc)})
+            return False
 
     def _retry_quarantine(self) -> None:
-        for cpu, gid in list(self.quarantine.items()):
-            self._sweep_game(cpu, gid)
-            if cpu not in self.quarantine:
+        for cpu, (gid, due) in list(self.quarantine.items()):
+            if self.now() < due:
+                continue
+            if self._sweep_game(cpu, gid):
+                del self.quarantine[cpu]
                 self._release(cpu, gid)
 
     # ------------------------------------------------------------------ helpers
@@ -509,7 +573,8 @@ class Scheduler:
         if threading.current_thread() is not threading.main_thread():
             return []
         restore = []
-        for sig in (signal.SIGINT, getattr(signal, "SIGTERM", None)):
+        for sig in (signal.SIGINT, getattr(signal, "SIGTERM", None),
+                    getattr(signal, "SIGHUP", None)):
             if sig is None:
                 continue
             try:

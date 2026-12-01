@@ -204,3 +204,32 @@ def test_m6_kill_and_resume_matches_an_uninterrupted_run(tmp_path, capsys):
             busy.pop(d["cpu"], None)
     assert seen_parallel[-3:] == [4, 2, 6] or seen_parallel[-2:] == [2, 6], seen_parallel
     assert 2 in seen_parallel and seen_parallel[-1] == 6
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(sys.platform == "win32", reason="checks POSIX pids")
+def test_workers_stop_soon_after_the_runner_is_hard_killed(tmp_path):
+    import os
+    args, results = make_event(tmp_path)
+    proc = start_cli(args)
+    try:
+        wait_until(lambda: len(events(results, "game_started")) >= 2, 120, proc)
+        pids = [d["worker_pid"] for _, d in events(results, "game_started")]
+        proc.kill()
+        proc.wait(30)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+
+    def alive(pid):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        try:   # a zombie of the dead runner counts as gone
+            with open(f"/proc/{pid}/stat") as f:
+                return f.read().split(") ")[-1][:1] != "Z"
+        except OSError:
+            return False
+
+    wait_until(lambda: not any(alive(p) for p in pids), 15)

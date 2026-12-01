@@ -14,7 +14,9 @@ bot child is only spawned at `hello`, which the referee sends after start() retu
     to PID 1, timeouts) is the bot's. The bot's startup budget covers only its own import.
 Nothing a bot controls produces InfraError (play_game's own ping ids start at 1).
 
-Identity: every container carries a random `arena.nonce` label. After the pong, start()
+Identity: every container carries a random `arena.nonce` label, and its name ends with the
+nonce's first 8 hex digits, so a replay never collides with a leftover of an earlier attempt
+(whose `docker run` may still have been in flight when its worker was killed). After the pong, start()
 resolves the container ID by that label; kill() and `rm -f` act on that ID, never on the name,
 so a renamed container, or a stale one holding our name, is never confused with ours.
 
@@ -114,8 +116,8 @@ def sweep(run_id: str | None = None, docker_cmd: str = "docker",
 
     The only bulk cleanup path. Never prunes and never touches unlabelled containers: the
     selection is the label filter, and removal goes by the container IDs it returned. Returns
-    the names whose removal a second `ps` confirmed; raises InfraError if Docker can't be
-    queried or the confirmation fails. Without run_id it removes EVERY arena container on the
+    the names it removed, once a second `ps` confirmed NOTHING is left under the filter; raises
+    InfraError if Docker can't be queried, the confirmation fails, or anything remains. Without run_id it removes EVERY arena container on the
     machine (a live tournament's too): use it only at startup/resume.
     """
     args = ["ps", "-a", "--filter", "label=arena.managed=1"]
@@ -131,12 +133,15 @@ def sweep(run_id: str | None = None, docker_cmd: str = "docker",
     found = dict(line.split(" ", 1) for line in listed.stdout.splitlines() if " " in line)
     if not found:
         return []
-    _docker(docker_cmd, "rm", "-f", *found)
-    left = _docker(docker_cmd, *args, "--format", "{{.ID}}")
+    rm = _docker(docker_cmd, "rm", "-f", *found)
+    left = _docker(docker_cmd, *args, "--format", "{{.ID}} {{.Names}}")
     if left is None or left.returncode != 0:
         raise InfraError(f"sweep could not confirm removal of {sorted(found.values())}")
-    remaining = set(left.stdout.split())
-    return sorted(name for cid, name in found.items() if cid not in remaining)
+    remaining = [line.split(" ", 1)[-1] for line in left.stdout.splitlines() if line.strip()]
+    if remaining:   # rm failed for some, or new ones appeared under the filter: not clean
+        why = (rm.stderr.strip()[:300] if rm is not None else "docker rm did not run")
+        raise InfraError(f"sweep left {sorted(remaining)} ({why or 'no error text'})")
+    return sorted(found.values())
 
 
 class DockerTransport(SubprocessTransport):
@@ -162,12 +167,12 @@ class DockerTransport(SubprocessTransport):
         self.cpu = cpu
         self.run_id = _label_value("run_id", run_id)
         self.game_id = _label_value("game_id", game_id)
-        self.name = container_name(run_id, game_id, color)
         self.color = _COLORS[color]
         self.image = image
         self.docker_cmd = docker_cmd
         self.infra_start_timeout = infra_start_timeout
         self.nonce = uuid.uuid4().hex
+        self.name = f"{container_name(run_id, game_id, color)}-{self.nonce[:8]}"
         self.container_id: str | None = None   # set once start() verified our container
         self.removed = False                    # True once close() confirmed it is gone
         self._killer: subprocess.Popen | None = None

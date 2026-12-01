@@ -190,3 +190,43 @@ def test_start_runs_to_a_champion_then_status_and_export(env, capsys, tmp_path):
         (t.team_id, t.snapshot) for t in before.teams()]
     fresh.close()
     before.close()
+
+
+# ----------------------------------------------------------------------------- review fixes
+
+def test_a_second_start_on_a_live_results_dir_is_refused(env):
+    from arena.runlock import RunnerLock
+    base, results = env
+    with RunnerLock(results):
+        with pytest.raises(SystemExit, match="already running"):
+            main(base + ["start", "--unsafe-no-sandbox"])
+        with pytest.raises(SystemExit, match="already running"):
+            main(base + ["start", "--fresh", "--unsafe-no-sandbox"])
+    assert not [p for p in results.iterdir() if p.name.startswith("old-")]   # nothing moved
+    lock = RunnerLock(results).acquire()          # released again: the next start may run
+    lock.release()
+
+
+def test_console_lines_are_single_line_and_printable(capsys):
+    from arena.cli import console_sink, one_line
+    assert one_line("a\nb\x1b[31mc\r") == "a b [31mc "
+    console_sink("game_end", {"slot": 0, "game_id": "G", "result": "1-0",
+                              "termination": "exception", "detail": "boom\nFAKE LINE"})
+    console_sink("game_start", {"slot": 0, "game_id": "G", "white": {"name": "W\x07"},
+                                "black": {"name": "B\nx"}})
+    out = capsys.readouterr().out
+    assert len(out.splitlines()) == 2 and "\x07" not in out and "\x1b" not in out
+
+
+def test_export_guards_csv_formulas(env, tmp_path):
+    from arena.cli import _cell
+    assert _cell("=HYPERLINK(1)") == "'=HYPERLINK(1)" and _cell("@x") == "'@x"
+    assert _cell("Team A") == "Team A" and _cell(3.5) == 3.5
+
+
+@pytest.mark.parametrize("name", ["x" * 41, "two\nlines", "bell\x07", "esc\x1b[2J"])
+def test_register_rejects_unprintable_or_long_names(tmp_path, name):
+    from arena.tournament import TournamentError
+    t = Tournament(Store(tmp_path / "r"), load_config(None))
+    with pytest.raises(TournamentError, match="printable"):
+        t.register([("a", name), ("b", "Fine")])

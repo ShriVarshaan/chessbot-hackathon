@@ -27,6 +27,7 @@ from pathlib import Path
 import arena  # noqa: F401  (puts starter_kit/ on sys.path)
 from arena.config import ConfigError, load_config
 from arena.models import GameStatus, Team
+from arena.runlock import RunnerLock, RunnerLocked
 from arena.store import Store, StoreError
 from arena.tournament import Tournament
 
@@ -49,20 +50,28 @@ def _stamp() -> str:
     return time.strftime("%H:%M:%S")
 
 
+def one_line(text, limit: int = 200) -> str:
+    """Untrusted text (team names, bot error text) as one printable line: no escape codes,
+    no newlines that could forge console output."""
+    return "".join(ch if ch.isprintable() else " " for ch in str(text))[:limit]
+
+
 def console_sink(etype: str, data: dict) -> None:
     """Short progress lines for the organiser's terminal (no per-move spam)."""
     if etype == "game_start":
         print(f"{_stamp()} [slot {data['slot'] + 1}] {data['game_id']}: "
-              f"{data['white']['name']} (W) vs {data['black']['name']} (B)", flush=True)
+              f"{one_line(data['white']['name'], 40)} (W) vs "
+              f"{one_line(data['black']['name'], 40)} (B)", flush=True)
     elif etype == "game_end":
         print(f"{_stamp()} [slot {data['slot'] + 1}] {data['game_id']}: "
               f"{data['result'] or '*'} {data['termination']}"
-              + (f" ({data['detail'][:120]})" if data.get("detail") else ""), flush=True)
+              + (f" ({one_line(data['detail'], 120)})" if data.get("detail") else ""),
+              flush=True)
     elif etype == "layout":
         print(f"{_stamp()} parallel = {data['parallel']}", flush=True)
     elif etype == "status":
         paused = " PAUSED" if data["paused"] else ""
-        msg = f": {data['message']}" if data.get("message") else ""
+        msg = f": {one_line(data['message'], 300)}" if data.get("message") else ""
         print(f"{_stamp()} status {data['phase']} round {data['round']}{paused}{msg}",
               flush=True)
 
@@ -125,16 +134,18 @@ _FRESH_MOVE = ("tournament.db", "tournament.db-wal", "tournament.db-shm", "pgn",
                "all_games.pgn", "export")
 
 
-def _fresh(d: Path) -> None:
+def _fresh(d: Path) -> str | None:
     """Start over keeping the teams: the old tournament moves to <results>/old-<time>/.
 
     Teams (ids, names, draw order, accepted snapshots) are carried over; disqualifications,
-    games, results and controls are not. Nothing is deleted. Stop the runner first.
+    games, results and controls are not. Nothing is deleted. The caller holds the runner lock.
+    Returns the old run_id (its containers should be swept), or None if there was nothing.
     """
     if not (d / "tournament.db").exists():
-        return
+        return None
     old = Store(d)
     teams = old.teams()
+    old_run = old.get_control()["run_id"]
     old.close()
     backup = d / f"old-{time.strftime('%Y%m%d-%H%M%S')}"
     backup.mkdir()
@@ -146,12 +157,25 @@ def _fresh(d: Path) -> None:
         new.add_team(Team(t.team_id, t.name, t.draw_order, t.snapshot))
     new.close()
     print(f"previous tournament moved to {backup}; {len(teams)} teams kept")
+    return old_run
 
 
 def cmd_start(args, cfg) -> int:
     d = _results_dir(args, cfg)
-    if args.fresh:
-        _fresh(d)
+    if not (d / "tournament.db").exists():
+        raise SystemExit(f"error: no tournament in {d} (nothing imported or started yet)")
+    try:
+        lock = RunnerLock(d).acquire()
+    except RunnerLocked as exc:
+        raise SystemExit(f"error: {exc}") from None
+    try:
+        return _start_locked(args, cfg, d)
+    finally:
+        lock.release()
+
+
+def _start_locked(args, cfg, d: Path) -> int:
+    old_run = _fresh(d) if args.fresh else None
     store = _open(args, cfg)
     t = Tournament(store, cfg)
     teams = store.teams()
@@ -171,8 +195,15 @@ def cmd_start(args, cfg) -> int:
                           event_sink=console_sink, ncpu=os.cpu_count() or 2,
                           sweeper=_no_sweep)
     else:
-        from arena.sandbox.build import ensure_image
-        image = ensure_image(allow_build=True)
+        from arena.sandbox import build
+        from arena.sandbox.docker_transport import sweep
+        build.ensure_image(allow_build=True)
+        # Run on the content-hash tag: a rebuild of arena-bot:1 mid-event can't switch harness.
+        image = f"{build.IMAGE_REPO}:{build.current_hash()}"
+        if build.image_hash(image=image) != build.current_hash():
+            raise SystemExit(f"error: image {image} is missing; run python -m arena.sandbox.build")
+        if old_run:
+            sweep(old_run)                     # containers of the run --fresh replaced
         sched = Scheduler(store, t, cfg, transport_factory=DockerFactory(image),
                           event_sink=console_sink)
     print(f"{_stamp()} {cfg['tournament']['name']}: {len(teams)} teams, run {sched.run_id[:8]}, "
@@ -244,6 +275,13 @@ def cmd_dq(args, cfg) -> int:
                                 "void": args.void}, args.wait)
 
 
+def _cell(value):
+    """Spreadsheet formula guard for untrusted text in CSV cells."""
+    if isinstance(value, str) and value[:1] in ("=", "+", "-", "@", chr(9), chr(13)):
+        return "'" + value
+    return value
+
+
 def cmd_export(args, cfg) -> int:
     store = _open(args, cfg)
     t = Tournament(store, cfg)
@@ -256,7 +294,7 @@ def cmd_export(args, cfg) -> int:
                 "sonneborn_berger", "wins", "draw_order"]
         w = csv.DictWriter(f, fieldnames=cols, extrasaction="ignore")
         w.writeheader()
-        w.writerows(standings)
+        w.writerows({k: _cell(v) for k, v in row.items()} for row in standings)
     (out / "bracket.json").write_text(json.dumps(t.display_bracket(), indent=1),
                                       encoding="utf-8")
     with open(out / "games.csv", "w", newline="", encoding="utf-8") as f:
@@ -265,7 +303,8 @@ def cmd_export(args, cfg) -> int:
                     "white_time_left", "black_time_left", "detail"])
         for r in store.results():
             w.writerow([r.game_id, r.white, r.black, r.result, r.termination.value, r.plies,
-                        f"{r.white_time_left:.3f}", f"{r.black_time_left:.3f}", r.detail])
+                        f"{r.white_time_left:.3f}", f"{r.black_time_left:.3f}",
+                        _cell(r.detail)])
     print(f"exported standings, bracket and games to {out}; PGNs are in "
           f"{store.dir / 'pgn'} and {store.dir / 'all_games.pgn'}")
     return 0

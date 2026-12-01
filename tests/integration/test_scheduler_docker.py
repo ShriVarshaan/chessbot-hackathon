@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -75,3 +76,52 @@ def test_four_team_tournament_on_two_slots_with_real_containers(tmp_path, image)
                                           "bracket"}
     finally:
         assert _containers(sched.run_id) == []
+
+
+def test_pause_now_during_container_boot_never_blocks_the_replay(tmp_path, image):
+    """Review I3: killing a worker while its `docker run` is in flight used to leave a
+    container holding the game's name, so every replay failed until needs_admin."""
+    snaps = tmp_path / "snapshots"
+    for tid, bot in TEAMS[:2]:
+        dest = snaps / tid
+        shutil.copytree(BOTS / bot, dest)
+        for p in [snaps, dest, *dest.rglob("*")]:
+            os.chmod(p, 0o755 if p.is_dir() else 0o644)
+    cfg = {"tournament": {"name": "Boot Cup", "seed": 4, "swiss_rounds": 1, "knockout_size": 2},
+           "time": {"base": 30.0, "increment": 0.5, "ply_cap": 10, "pace": 0.05,
+                    "ping_count": 2},
+           "run": {"parallel": 1, "max_retries": 2}}
+    store = Store(tmp_path / "results")
+    t = Tournament(store, cfg)
+    t.register([(tid, f"Team {tid}") for tid, _ in TEAMS[:2]])
+    for tid, _ in TEAMS[:2]:
+        store.set_snapshot(tid, str(snaps / tid))
+    sched = Scheduler(store, t, cfg, transport_factory=DockerFactory(image), poll=0.05,
+                      settle=3.0)
+    sched.startup()
+    try:
+        for attempt in range(3):                      # kill three times, at different moments
+            # with parallel 1 the only CPU stays quarantined until its settle sweep is clean
+            wait_end = time.monotonic() + 60
+            while not sched.running and time.monotonic() < wait_end:
+                sched.tick()
+                time.sleep(0.05)
+            assert len(sched.running) == 1
+            time.sleep(0.05 + 0.25 * attempt)         # inside the container boot window
+            store.enqueue_command("pause_now", {})
+            sched.tick()
+            assert not sched.running and sched.quarantine
+            store.enqueue_command("resume", {})
+        end = time.monotonic() + 600
+        while not sched.done() and time.monotonic() < end:
+            sched.tick()
+            time.sleep(0.05)
+        assert sched.done(), store.game_rows()
+        assert all(r["status"] == "done" and r["retries"] == 0 for r in store.game_rows())
+        while sched.quarantine and time.monotonic() < end:
+            sched.tick()
+            time.sleep(0.2)
+        assert not sched.quarantine
+    finally:
+        sched.shutdown()
+    assert _containers(sched.run_id) == []

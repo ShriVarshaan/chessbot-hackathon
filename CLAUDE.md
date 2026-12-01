@@ -1,5 +1,7 @@
 # chessbot-hackathon: working rules
 
+> **Revised 2026-12-01:** remaining work is done natively in one session (main model Sonnet), one milestone at a time. There are no implementation or reviewer subagents and no worktrees. The only exceptions are one Opus subagent for the sandbox/referee security review and Haiku subagents for bulk mechanical work. Run the tests after each milestone, then commit and push. See PLAN.md, "Execution approach (revised 2026-12-01)". The "Roles" and "Task loop" sections below are historical.
+
 ## Start of every session
 1. Read `docs/PROGRESS.md` (where we are), then `docs/PLAN.md` (what we're building), then `git log --oneline -20`.
 2. Trust PROGRESS and git over memory. A task marked complete there is done; don't redo it.

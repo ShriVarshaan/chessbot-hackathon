@@ -33,6 +33,20 @@ A read-only red-team critique of the first draft found 19 issues, including two 
 
 ---
 
+## Execution approach (revised 2026-12-01, overrides §4.3 and the per-task reviewer column in §4.2)
+
+To reduce usage, the remaining work is done **natively in one session, with Sonnet as the main model, one milestone at a time**:
+- **No implementation subagents and no per-task reviewer subagents.** The session writes the code itself, test-first, following the existing briefs in `docs/briefs/` as specs (or writing a short spec where none exists).
+- **Verification:** run the tests after each milestone (fast suite on Windows; `-m docker` suite and the Linux-only tests in WSL). Commit and push only when they pass. One final review at the end (M13).
+- **Only two exceptions:**
+  - **One Opus subagent** for the security review of the sandbox and referee: T07a fix-round completion, plus the scheduler's container lifecycle. Run it once, after M2 and M6 are both done, or once per milestone if needed.
+  - **Haiku subagents only for bulk mechanical tasks**, such as generating test bots or large fixture sets.
+- **Branches:** work directly on `main`, or on one short-lived branch per milestone, merged when its tests pass. No worktrees. The exception is the existing branch `task/T07a-sandbox`, which holds unfinished work; finish it, then merge.
+- The model and effort columns in §4.1/§4.2 are historical for completed tasks.
+- `docs/PROGRESS.md` stays the single source of truth for resuming.
+
+---
+
 ## 0. Rules and defaults
 
 ✅ = confirmed by you. Everything else is a default you can override.

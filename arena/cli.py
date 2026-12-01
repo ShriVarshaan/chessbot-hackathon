@@ -1,0 +1,341 @@
+"""Admin CLI: `python -m arena <command>` (PLAN 2.7).
+
+The runner (`start`) and the admin commands talk only through the SQLite store: admin
+commands go into the commands table and the runner applies them on its next tick (or as soon
+as it starts, if it isn't running). That works whether the runner is up or down, and there is
+no network admin surface.
+
+    start [--parallel N] [--fresh]       start or resume (blocks); --fresh starts over
+    status [--json]                      phase, games, problems, standings
+    pause [--now] | resume
+    set-parallel N                       1..8, live
+    rerun GAME_ID [--force]
+    dq TEAM --reason TEXT [--void]
+    export [--out DIR]                   standings / bracket / games as CSV + JSON
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import os
+import sys
+import time
+from collections import Counter
+from pathlib import Path
+
+import arena  # noqa: F401  (puts starter_kit/ on sys.path)
+from arena.config import ConfigError, load_config
+from arena.models import GameStatus, Team
+from arena.store import Store, StoreError
+from arena.tournament import Tournament
+
+WAIT = 3.0     # seconds an admin command waits for the runner's acknowledgement
+
+
+class _PlainFactory:
+    """--unsafe-no-sandbox: bots as plain subprocesses. Development only (picklable)."""
+
+    def __call__(self, snapshot_dir, cpu, run_id, game_id, color):
+        from harness.transport import SubprocessTransport, runner_command
+        return SubprocessTransport(runner_command(snapshot_dir))
+
+
+def _no_sweep(run_id, game_id=None):
+    return []
+
+
+def _stamp() -> str:
+    return time.strftime("%H:%M:%S")
+
+
+def console_sink(etype: str, data: dict) -> None:
+    """Short progress lines for the organiser's terminal (no per-move spam)."""
+    if etype == "game_start":
+        print(f"{_stamp()} [slot {data['slot'] + 1}] {data['game_id']}: "
+              f"{data['white']['name']} (W) vs {data['black']['name']} (B)", flush=True)
+    elif etype == "game_end":
+        print(f"{_stamp()} [slot {data['slot'] + 1}] {data['game_id']}: "
+              f"{data['result'] or '*'} {data['termination']}"
+              + (f" ({data['detail'][:120]})" if data.get("detail") else ""), flush=True)
+    elif etype == "layout":
+        print(f"{_stamp()} parallel = {data['parallel']}", flush=True)
+    elif etype == "status":
+        paused = " PAUSED" if data["paused"] else ""
+        msg = f": {data['message']}" if data.get("message") else ""
+        print(f"{_stamp()} status {data['phase']} round {data['round']}{paused}{msg}",
+              flush=True)
+
+
+# ----------------------------------------------------------------------------- helpers
+
+def _results_dir(args, cfg) -> Path:
+    return Path(args.results or cfg["run"]["results_dir"])
+
+
+_OPENED: list[Store] = []     # closed by main(), so Windows can move the files afterwards
+
+
+def _open(args, cfg, must_exist: bool = True) -> Store:
+    d = _results_dir(args, cfg)
+    if must_exist and not (d / "tournament.db").exists():
+        raise SystemExit(f"error: no tournament in {d} (nothing imported or started yet)")
+    store = Store(d)
+    _OPENED.append(store)
+    return store
+
+
+def _admin(store: Store, name: str, cmd_args: dict, wait: float) -> int:
+    cid = store.enqueue_command(name, cmd_args)
+    deadline = time.monotonic() + wait
+    while time.monotonic() < deadline:
+        c = store.command(cid)
+        if c and c["done"]:
+            print(c["message"])
+            return 0 if c["ok"] else 1
+        time.sleep(0.1)
+    print(f"queued as command #{cid}: the runner applies it on its next tick, "
+          f"or when it starts")
+    return 0
+
+
+def _status_dict(store: Store, t: Tournament, cfg: dict) -> dict:
+    ctl = store.get_control()
+    rows = store.game_rows()
+    stage, rnd = t.current()
+    return {
+        "title": cfg["tournament"]["name"], "run_id": ctl["run_id"], "phase": t.phase(),
+        "stage": stage.value, "round": rnd, "paused": bool(ctl["paused"]),
+        "parallel": ctl["parallel"] or cfg["run"]["parallel"],
+        "games": dict(Counter(r["status"] for r in rows)),
+        "needs_admin": [r for r in rows if r["status"] == GameStatus.NEEDS_ADMIN.value],
+        "retried": [r for r in rows if r["retries"] and r["status"] != "needs_admin"],
+        "pending_commands": [{"id": i, "name": n, "args": a}
+                             for i, n, a in store.pending_commands()],
+        "disqualified": store.disqualified(),
+        "teams": len(store.teams()),
+        "standings": t.display_standings() if t.phase() != "setup" else [],
+        "champion": t.champion(),
+    }
+
+
+# ----------------------------------------------------------------------------- commands
+
+_FRESH_MOVE = ("tournament.db", "tournament.db-wal", "tournament.db-shm", "pgn", "games",
+               "all_games.pgn", "export")
+
+
+def _fresh(d: Path) -> None:
+    """Start over keeping the teams: the old tournament moves to <results>/old-<time>/.
+
+    Teams (ids, names, draw order, accepted snapshots) are carried over; disqualifications,
+    games, results and controls are not. Nothing is deleted. Stop the runner first.
+    """
+    if not (d / "tournament.db").exists():
+        return
+    old = Store(d)
+    teams = old.teams()
+    old.close()
+    backup = d / f"old-{time.strftime('%Y%m%d-%H%M%S')}"
+    backup.mkdir()
+    for name in _FRESH_MOVE:
+        if (d / name).exists():
+            os.replace(d / name, backup / name)
+    new = Store(d)
+    for t in teams:
+        new.add_team(Team(t.team_id, t.name, t.draw_order, t.snapshot))
+    new.close()
+    print(f"previous tournament moved to {backup}; {len(teams)} teams kept")
+
+
+def cmd_start(args, cfg) -> int:
+    d = _results_dir(args, cfg)
+    if args.fresh:
+        _fresh(d)
+    store = _open(args, cfg)
+    t = Tournament(store, cfg)
+    teams = store.teams()
+    if len(teams) < 2:
+        raise SystemExit("error: fewer than 2 teams registered: import submissions first")
+    dq = store.disqualified()
+    missing = [x.team_id for x in teams if not x.snapshot and x.team_id not in dq]
+    if missing:
+        raise SystemExit(f"error: no accepted submission for: {', '.join(missing)}")
+    if args.parallel is not None:
+        store.set_control(parallel=args.parallel)
+    from arena.scheduler import DockerFactory, Scheduler
+    if args.unsafe_no_sandbox:
+        print("WARNING: --unsafe-no-sandbox runs bots as plain processes on this machine. "
+              "Development only; never with untrusted code.", file=sys.stderr)
+        sched = Scheduler(store, t, cfg, transport_factory=_PlainFactory(),
+                          event_sink=console_sink, ncpu=os.cpu_count() or 2,
+                          sweeper=_no_sweep)
+    else:
+        from arena.sandbox.build import ensure_image
+        image = ensure_image(allow_build=True)
+        sched = Scheduler(store, t, cfg, transport_factory=DockerFactory(image),
+                          event_sink=console_sink)
+    print(f"{_stamp()} {cfg['tournament']['name']}: {len(teams)} teams, run {sched.run_id[:8]}, "
+          f"parallel {sched.parallel} (Ctrl+C stops; `start` again resumes)", flush=True)
+    sched.run()
+    champ = t.champion()
+    print(f"{_stamp()} " + (f"champion: {champ}" if champ else
+                            "runner stopped; `python -m arena start` resumes"), flush=True)
+    return 0
+
+
+def cmd_status(args, cfg) -> int:
+    store = _open(args, cfg)
+    st = _status_dict(store, Tournament(store, cfg), cfg)
+    if args.json:
+        print(json.dumps(st, indent=1))
+        return 0
+    print(f"{st['title']}  (run {st['run_id'][:8]}, {st['teams']} teams)")
+    print(f"phase: {st['phase']}  stage: {st['stage']} round {st['round']}  "
+          f"paused: {'yes' if st['paused'] else 'no'}  parallel: {st['parallel']}")
+    print("games: " + (", ".join(f"{k} {v}" for k, v in sorted(st["games"].items()))
+                       or "none yet"))
+    for r in st["needs_admin"]:
+        print(f"  NEEDS ADMIN {r['game_id']} (after {r['retries']} faults): {r['reason']}"
+              f"  -> fix, then `rerun {r['game_id']}`")
+    for r in st["retried"]:
+        print(f"  retried {r['game_id']} x{r['retries']}: {r['reason']}")
+    for c in st["pending_commands"]:
+        print(f"  pending command #{c['id']}: {c['name']} {c['args'] or ''}")
+    for team, why in st["disqualified"].items():
+        print(f"  disqualified {team}: {why}")
+    if st["standings"]:
+        print(f"{'#':>2}  {'team':<16} {'name':<24} {'pts':>4} {'buch':>5} {'SB':>5} {'W':>2}")
+        for r in st["standings"]:
+            print(f"{r['rank']:>2}  {r['team_id']:<16} {str(r['name'])[:24]:<24} "
+                  f"{r['score']:>4g} {r['buchholz']:>5g} {r['sonneborn_berger']:>5g} "
+                  f"{r['wins']:>2}")
+    if st["champion"]:
+        print(f"champion: {st['champion']}")
+    return 0
+
+
+def cmd_pause(args, cfg) -> int:
+    return _admin(_open(args, cfg), "pause_now" if args.now else "pause", {}, args.wait)
+
+
+def cmd_resume(args, cfg) -> int:
+    return _admin(_open(args, cfg), "resume", {}, args.wait)
+
+
+def cmd_set_parallel(args, cfg) -> int:
+    return _admin(_open(args, cfg), "set_parallel", {"n": args.n}, args.wait)
+
+
+def cmd_rerun(args, cfg) -> int:
+    store = _open(args, cfg)
+    try:
+        store.game(args.game_id)
+    except StoreError:
+        raise SystemExit(f"error: unknown game {args.game_id}") from None
+    return _admin(store, "rerun", {"game_id": args.game_id, "force": args.force}, args.wait)
+
+
+def cmd_dq(args, cfg) -> int:
+    store = _open(args, cfg)
+    if args.team not in {t.team_id for t in store.teams()}:
+        raise SystemExit(f"error: unknown team {args.team}")
+    return _admin(store, "dq", {"team_id": args.team, "reason": args.reason,
+                                "void": args.void}, args.wait)
+
+
+def cmd_export(args, cfg) -> int:
+    store = _open(args, cfg)
+    t = Tournament(store, cfg)
+    out = Path(args.out) if args.out else _results_dir(args, cfg) / "export"
+    out.mkdir(parents=True, exist_ok=True)
+    standings = t.display_standings()
+    (out / "standings.json").write_text(json.dumps(standings, indent=1), encoding="utf-8")
+    with open(out / "standings.csv", "w", newline="", encoding="utf-8") as f:
+        cols = ["rank", "team_id", "name", "score", "buchholz", "head_to_head",
+                "sonneborn_berger", "wins", "draw_order"]
+        w = csv.DictWriter(f, fieldnames=cols, extrasaction="ignore")
+        w.writeheader()
+        w.writerows(standings)
+    (out / "bracket.json").write_text(json.dumps(t.display_bracket(), indent=1),
+                                      encoding="utf-8")
+    with open(out / "games.csv", "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["game_id", "white", "black", "result", "termination", "plies",
+                    "white_time_left", "black_time_left", "detail"])
+        for r in store.results():
+            w.writerow([r.game_id, r.white, r.black, r.result, r.termination.value, r.plies,
+                        f"{r.white_time_left:.3f}", f"{r.black_time_left:.3f}", r.detail])
+    print(f"exported standings, bracket and games to {out}; PGNs are in "
+          f"{store.dir / 'pgn'} and {store.dir / 'all_games.pgn'}")
+    return 0
+
+
+# ----------------------------------------------------------------------------- parser
+
+def _parallel(text: str) -> int:
+    n = int(text)
+    if not 1 <= n <= 8:
+        raise argparse.ArgumentTypeError("must be 1..8")
+    return n
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(prog="python -m arena", description="Chess bot arena admin.")
+    ap.add_argument("--config", default="arena.toml", help="config file (default arena.toml)")
+    ap.add_argument("--results", help="results dir (default: [run] results_dir)")
+    sub = ap.add_subparsers(dest="cmd", required=True, metavar="command")
+
+    p = sub.add_parser("start", help="start or resume the tournament (blocks)")
+    p.add_argument("--parallel", type=_parallel, help="games at once, 1..8 (stored)")
+    p.add_argument("--fresh", action="store_true",
+                   help="start over keeping the teams (old results move to <results>/old-*)")
+    p.add_argument("--unsafe-no-sandbox", action="store_true", help=argparse.SUPPRESS)
+    p.set_defaults(func=cmd_start)
+
+    p = sub.add_parser("status", help="phase, games, problems, standings")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_status)
+
+    def admin(name, func, help_):
+        q = sub.add_parser(name, help=help_)
+        q.add_argument("--wait", type=float, default=WAIT,
+                       help=f"seconds to wait for the runner's answer (default {WAIT:g})")
+        q.set_defaults(func=func)
+        return q
+
+    admin("pause", cmd_pause, "start nothing new (running games finish)").add_argument(
+        "--now", action="store_true", help="also stop running games; they are replayed")
+    admin("resume", cmd_resume, "resume after pause")
+    admin("set-parallel", cmd_set_parallel, "change games at once, live").add_argument(
+        "n", type=_parallel)
+    q = admin("rerun", cmd_rerun, "void a game's result and play it again")
+    q.add_argument("game_id")
+    q.add_argument("--force", action="store_true",
+                   help="even if later rounds exist (they keep their pairings)")
+    q = admin("dq", cmd_dq, "disqualify a team")
+    q.add_argument("team")
+    q.add_argument("--reason", required=True)
+    q.add_argument("--void", action="store_true", help="annul all their Swiss games")
+
+    p = sub.add_parser("export", help="write standings/bracket/games CSV + JSON")
+    p.add_argument("--out", help="output dir (default <results>/export)")
+    p.set_defaults(func=cmd_export)
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        cfg = load_config(args.config)
+    except ConfigError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    try:
+        return args.func(args, cfg)
+    except StoreError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    finally:
+        while _OPENED:
+            _OPENED.pop().close()

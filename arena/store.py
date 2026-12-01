@@ -445,6 +445,23 @@ class Store:
         return [(i, n, json.loads(a)) for i, n, a in self._read(
             "SELECT id,name,args FROM commands WHERE done=0 ORDER BY id")]
 
+    def command(self, cmd_id: int) -> dict | None:
+        """One command's state: {"id","name","args","done","ok","message"}, or None."""
+        rows = self._read("SELECT id,name,args,done,ok,message FROM commands WHERE id=?",
+                          (cmd_id,))
+        if not rows:
+            return None
+        i, n, a, done, ok, msg = rows[0]
+        return {"id": i, "name": n, "args": json.loads(a), "done": bool(done),
+                "ok": None if ok is None else bool(ok), "message": msg}
+
+    def game_rows(self) -> list[dict]:
+        """Every game's bookkeeping, in creation order (for `arena status`)."""
+        return [{"game_id": g, "stage": st, "round": r, "status": s, "retries": n,
+                 "reason": why}
+                for g, st, r, s, n, why in self._read(
+                    "SELECT game_id,stage,round,status,retries,reason FROM games ORDER BY seq")]
+
     def complete_command(self, cmd_id: int, ok: bool, message: str) -> None:
         self._write("UPDATE commands SET done=1, ok=?, message=? WHERE id=?",
                     (1 if ok else 0, message, cmd_id))

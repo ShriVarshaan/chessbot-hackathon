@@ -143,6 +143,8 @@ class Scheduler:
                 signal.signal(sig, old)
 
     def startup(self) -> None:
+        self.store.log_event("runner_start", {"parallel": self.parallel,
+                                              "max_parallel": self.max_parallel})
         n = self.store.requeue_running()
         if n:
             self.store.log_event("resume", {"requeued": n})
@@ -312,7 +314,7 @@ class Scheduler:
         if not clean:
             self._sweep_game(r.cpu, gid)
         if r.cpu not in self.quarantine:
-            self.slots.release(r.cpu)
+            self._release(r.cpu, r.spec.game_id)
         try:
             if out["termination"] == "aborted":
                 status = self.store.mark_aborted(gid, out.get("detail", "")[:500],
@@ -365,7 +367,7 @@ class Scheduler:
         missing = [tid for tid in (spec.white, spec.black)
                    if tid not in teams or not teams[tid].snapshot]
         if missing:
-            self.slots.release(cpu)
+            self._release(cpu, gid)
             status = self.store.mark_aborted(gid, f"no snapshot for {', '.join(missing)}",
                                              self.max_retries)
             if status is GameStatus.NEEDS_ADMIN:
@@ -396,10 +398,13 @@ class Scheduler:
             proc.start()
         except OSError as exc:
             del self.running[gid]
-            self.slots.release(cpu)
+            self._release(cpu, gid)
             self.store.mark_aborted(gid, f"cannot start worker: {exc}", self.max_retries)
             return
         self.start_log.append((gid, cpu, self.parallel, len(self.running)))
+        self.store.log_event("game_started", {"game_id": gid, "cpu": cpu,
+                                              "parallel": self.parallel,
+                                              "running": len(self.running)})
         self._emit("game_start", start)
 
     def _game_cfg(self, spec: GameSpec, book: list[str], teams: dict) -> dict:
@@ -422,7 +427,11 @@ class Scheduler:
         self.running.pop(r.spec.game_id, None)
         self._sweep_game(r.cpu, r.spec.game_id)
         if r.cpu not in self.quarantine:
-            self.slots.release(r.cpu)
+            self._release(r.cpu, r.spec.game_id)
+
+    def _release(self, cpu: int, game_id: str) -> None:
+        self.slots.release(cpu)
+        self.store.log_event("slot_released", {"game_id": game_id, "cpu": cpu})
 
     @staticmethod
     def _terminate(proc) -> None:
@@ -446,7 +455,7 @@ class Scheduler:
         for cpu, gid in list(self.quarantine.items()):
             self._sweep_game(cpu, gid)
             if cpu not in self.quarantine:
-                self.slots.release(cpu)
+                self._release(cpu, gid)
 
     # ------------------------------------------------------------------ helpers
     def _clamp(self, n: int) -> tuple[int, str | None]:

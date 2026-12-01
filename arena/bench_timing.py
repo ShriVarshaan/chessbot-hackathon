@@ -9,8 +9,11 @@ timer bot (fixed work per move, reporting its own get_move time on stderr). Per 
   overhead = referee elapsed (t_recv - t_send) - bot's own get_move time
   excess   = charged - bot's own get_move time   (what the clock took beyond the bot's work)
 
-and per slot the median time of the fixed work (the CPU-speed spread). T15 extends this into
-the full study (`bench-timing --levels 4,3,2`, `timing-report`).
+and per slot the median time of the fixed work (the CPU-speed spread).
+
+T15: `python -m arena bench-timing --levels 4,3,2` runs the study and `python -m arena
+timing-report [--bench FILE] [--md OUT]` summarises it (recommended N) together with the latest
+tournament's per-move timings from <results>/games/*.json.
 """
 from __future__ import annotations
 
@@ -135,6 +138,93 @@ def _fmt(d: dict) -> str:
         return "n=0"
     return (f"n={d['n']} median {d['median']:.2f} p95 {d['p95']:.2f} p99 {d['p99']:.2f} "
             f"max {d['max']:.2f} min {d['min']:.2f}")
+
+
+# ----------------------------------------------------------------------------- T15 report
+
+P99_TARGET_MS = 20.0       # PLAN M10: referee overcharge p99 at the chosen level
+SPREAD_LIMIT = 1.25        # max/min median work across slots
+
+
+def recommend(report: dict) -> tuple[int | None, list[str]]:
+    """Highest measured level whose overcharge p99 < 20 ms, every container was removed, and
+    the slot spread stays <= 1.25x. Returns (level or None, reasons per level)."""
+    best, why = None, []
+    for lvl in report.get("levels", []):
+        n, ex, ws = lvl["level"], lvl["excess_ms"], lvl["work_spread"]
+        problems = []
+        if not ex.get("n"):
+            problems.append("no samples")
+        elif ex["p99"] >= P99_TARGET_MS:
+            problems.append(f"overcharge p99 {ex['p99']:.1f} ms >= {P99_TARGET_MS:g}")
+        if (ws.get("max_over_min") or 1.0) > SPREAD_LIMIT:
+            problems.append(f"slot spread {ws['max_over_min']:.2f}x > {SPREAD_LIMIT}x")
+        if not lvl.get("all_removed", True):
+            problems.append("containers not removed")
+        why.append(f"N={n}: " + ("ok" if not problems else "; ".join(problems)))
+        if not problems and (best is None or n > best):
+            best = n
+    return best, why
+
+
+def games_summary(results_dir: str | Path) -> dict:
+    """Per-move timing of a real tournament from <results>/games/*.json."""
+    files = sorted(p for p in Path(results_dir, "games").glob("*.json") if p.stem.count(".") == 0)
+    charged, rtts, allow, margins, flags = [], [], [], [], []
+    per_cpu: dict[int, list[float]] = {}
+    for f in files:
+        g = json.loads(f.read_text(encoding="utf-8"))
+        for r in g.get("records", []):
+            charged.append(r["charged"])
+            margins.append(r["time_left_after"])
+            per_cpu.setdefault(g.get("cpu", 0), []).append(r["charged"])
+        rtts += [x for xs in g.get("ping_rtts", {}).values() for x in xs]
+        allow += list(g.get("allowance", {}).values())
+        if g.get("termination") == "time_forfeit":
+            flags.append({"game": g["game_id"], "detail": g.get("detail", "")[:200]})
+    return {"games": len(files), "moves": len(charged), "charged_ms": _dist_ms(charged),
+            "ping_rtt_ms": _dist_ms(rtts), "allowance_ms": _dist_ms(allow),
+            "close_calls": sum(1 for m in margins if m < 0.2), "flags": flags,
+            "per_cpu_median_charged_ms": {c: statistics.median(v) * 1e3
+                                          for c, v in sorted(per_cpu.items()) if v}}
+
+
+def report_markdown(bench: dict | None, games: dict | None) -> str:
+    out = ["# Timing report", ""]
+    if bench:
+        n, why = recommend(bench)
+        out += [f"Benchmark: {bench.get('when', '?')} on `{bench.get('host', '?')}`; pace "
+                f"{bench.get('pace')} s, {bench.get('plies')} plies, timer bot (fixed work).", "",
+                "| N | moves | overhead ms median / p95 / p99 / max | overcharge ms median / p95 "
+                "/ p99 / max | ping RTT ms median / p99 | slot work max/min | CV |",
+                "|---|---|---|---|---|---|---|"]
+        for lvl in bench.get("levels", []):
+            o, e, r, ws = lvl["overhead_ms"], lvl["excess_ms"], lvl["ping_rtt_ms"],                 lvl["work_spread"]
+            q = lambda d, k: f"{d[k]:.2f}" if d.get("n") else "-"  # noqa: E731
+            out.append(f"| {lvl['level']} | {lvl['moves']} | {q(o, 'median')} / {q(o, 'p95')} / "
+                       f"{q(o, 'p99')} / {q(o, 'max')} | {q(e, 'median')} / {q(e, 'p95')} / "
+                       f"{q(e, 'p99')} / {q(e, 'max')} | {q(r, 'median')} / {q(r, 'p99')} | "
+                       f"{(ws.get('max_over_min') or 0):.3f} | {ws.get('cv', 0):.3f} |")
+        out += ["", f"**Recommended parallelism: N={n}**" if n else
+                "**No measured level met the targets.**",
+                f"(targets: overcharge p99 < {P99_TARGET_MS:g} ms, slot spread <= "
+                f"{SPREAD_LIMIT}x, every container removed)", ""]
+        out += [f"- {w}" for w in why] + [""]
+    if games:
+        c, r, a = games["charged_ms"], games["ping_rtt_ms"], games["allowance_ms"]
+        out += ["## Latest tournament", "",
+                f"{games['games']} games, {games['moves']} bot moves. Charged per move ms: "
+                + (f"median {c['median']:.1f}, p99 {c['p99']:.1f}, max {c['max']:.1f}"
+                   if c.get("n") else "n/a") + ".",
+                "Calibration ping RTT ms: " + (f"median {r['median']:.2f}, p99 {r['p99']:.2f}"
+                                               if r.get("n") else "n/a")
+                + "; allowance ms: " + (f"median {a['median']:.2f}, max {a['max']:.2f}"
+                                       if a.get("n") else "n/a") + ".",
+                f"Moves leaving < 0.2 s on the clock: {games['close_calls']}. "
+                f"Time forfeits: {len(games['flags'])}.", ""]
+        for f in games["flags"]:
+            out.append(f"- {f['game']}: {f['detail']}")
+    return "\n".join(out).rstrip() + "\n"
 
 
 def main(argv: list[str] | None = None) -> int:

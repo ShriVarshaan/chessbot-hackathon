@@ -18,6 +18,9 @@ no network admin surface.
     demo [--parallel N]                  8 baseline bots, sandboxed, on the live display
     dryrun [--parallel N]                15 dummy bots end to end, with assertions (M9)
     export-kit [--out ZIP]               dist/starter_kit.zip for participants
+    anticheat [--stockfish P] [--refs D] engine match rate + code similarity (evidence only)
+    bench-timing [--levels 4,3,2]        timing study in the sandbox (WSL/Linux)
+    timing-report [--bench F] [--md OUT] study + latest tournament timings -> recommended N
 """
 from __future__ import annotations
 
@@ -455,6 +458,35 @@ def cmd_export_kit(args, cfg) -> int:
     return 0
 
 
+def cmd_anticheat(args, cfg) -> int:
+    from arena.anticheat import run_anticheat
+    return run_anticheat(args, cfg)
+
+
+def cmd_bench_timing(args, cfg) -> int:
+    from arena import bench_timing
+    return bench_timing.main(["--levels", args.levels, "--games-per-slot",
+                              str(args.games_per_slot), "--plies", str(args.plies),
+                              "--pace", str(args.pace), "--out", args.out])
+
+
+def cmd_timing_report(args, cfg) -> int:
+    from arena.bench_timing import games_summary, report_markdown
+    bench = None
+    if args.bench and Path(args.bench).exists():
+        bench = json.loads(Path(args.bench).read_text(encoding="utf-8"))
+    res = _results_dir(args, cfg)
+    games = games_summary(res) if (res / "games").is_dir() else None
+    if bench is None and games is None:
+        raise SystemExit(f"error: nothing to report: no {args.bench} and no {res / 'games'}")
+    text = report_markdown(bench, games)
+    if args.md:
+        Path(args.md).write_text(text, encoding="utf-8")
+        print(f"wrote {args.md}")
+    print(text)
+    return 0
+
+
 def cmd_dryrun(args, cfg) -> int:
     from arena.dryrun import run_dryrun
     return run_dryrun(args, cfg)
@@ -552,6 +584,29 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--wheel", help="python-chess wheel to vendor (default: pip wheel)")
     p.add_argument("--no-vendor", action="store_true", help="leave out the offline wheel")
     p.set_defaults(func=cmd_export_kit)
+
+    p = sub.add_parser("anticheat", help="engine match rate + code similarity (evidence)")
+    p.add_argument("--stockfish", help="path to a UCI engine (skip the engine part if absent)")
+    p.add_argument("--depth", type=int, default=12)
+    p.add_argument("--phase", choices=["all", "swiss", "knockout"], default="all")
+    p.add_argument("--pgn", help="analyse this PGN file instead of <results>/games")
+    p.add_argument("--skip-plies", type=int, default=6, help="with --pgn: opening plies to skip")
+    p.add_argument("--refs", help="reference corpus dir (one folder or .py per engine)")
+    p.add_argument("--threshold", type=float, default=0.5)
+    p.set_defaults(func=cmd_anticheat)
+
+    p = sub.add_parser("bench-timing", help="timing study at several parallel levels (WSL)")
+    p.add_argument("--levels", default="4,3,2")
+    p.add_argument("--games-per-slot", type=int, default=3)
+    p.add_argument("--plies", type=int, default=120)
+    p.add_argument("--pace", type=float, default=0.25)
+    p.add_argument("--out", default="results/bench/timing.json")
+    p.set_defaults(func=cmd_bench_timing)
+
+    p = sub.add_parser("timing-report", help="summarise the timing study + latest tournament")
+    p.add_argument("--bench", default="results/bench/timing.json")
+    p.add_argument("--md", help="also write the report as Markdown to this file")
+    p.set_defaults(func=cmd_timing_report)
     return ap
 
 

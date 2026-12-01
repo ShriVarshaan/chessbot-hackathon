@@ -28,7 +28,9 @@ submit it.
 
 ## Quick start
 
-Run these five steps from the `starter_kit/` folder.
+Get the kit, either by cloning the starter repo the organisers share
+(`git clone <url>`) or by unzipping `starter_kit.zip`. Then run these five
+steps from inside that folder.
 
 **1. Install the chess library.**
 
@@ -36,8 +38,7 @@ Run these five steps from the `starter_kit/` folder.
 pip install chess==1.11.2
 ```
 
-If the organisers gave you a kit with a `vendor/` folder, you are offline.
-Install from the folder instead:
+No internet? Install the copy bundled in the `vendor/` folder instead:
 
 ```bash
 pip install vendor/chess-1.11.2*
@@ -267,7 +268,9 @@ Each rule has a reason. Please read them before you start.
 - **Do not include:**
   - `__pycache__`
   - data files
-  - `check.py`, `play.py` or `bots/`
+  - `check.py`, `play.py`, `bots/`, `harness/` or `vendor/`
+  - `.git` (if you cloned the starter repo, copy just your `.py` files
+    into a new folder)
 - Zip the folder, or hand it over the way the organisers tell you.
 - **Run `python check.py` first.** It runs the same checks as the organisers:
   the rules, plus 2 test games.

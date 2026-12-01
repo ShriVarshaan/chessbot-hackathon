@@ -40,7 +40,8 @@ ROOT = Path(__file__).resolve().parents[1]
 RANDOM_BOT = ROOT / "starter_kit" / "bots" / "random_bot"
 LOSS_REASONS = frozenset({"illegal_move", "time_forfeit", "invalid_output", "bad_return",
                           "exception", "crash", "startup_failure"})
-SKIP_NAMES = frozenset({"__pycache__", "__MACOSX", ".DS_Store", "Thumbs.db", ".git"})
+SKIP_NAMES = frozenset({"__pycache__", "__MACOSX", ".DS_Store", "Thumbs.db", ".git",
+                        ".gitignore", ".gitattributes", ".venv", ".vscode", ".idea"})
 REMINDER = ("Reminder: the tournament sandbox runs Python 3.12 with no network, no file writes, "
             "512 MB of memory and 1 CPU.")
 TEXT_CAP = 12000          # characters of the paste-to-team report

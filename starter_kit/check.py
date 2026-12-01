@@ -6,8 +6,8 @@
 2. Smoke test: two short games against bots/random_bot with the real clock (30+0.5).
 
 Your submission is just `bot.py` plus your own helper .py files. When BOT_DIR is this kit's
-folder, the kit's own files (check.py, play.py, bots/, harness/, README.md, requirements.txt,
-__pycache__/, vendor/) are ignored: the check runs on a temporary copy without them.
+folder (or your clone of the starter repo), the kit's own files (check.py, play.py, bots/,
+harness/, README.md, requirements.txt, __pycache__/, vendor/, .git, venv/ ...) are ignored: the check runs on a temporary copy without them.
 
 Exit code: 0 pass, 1 fail, 2 usage error.
 """
@@ -25,7 +25,10 @@ import play  # noqa: E402
 
 KIT = os.path.dirname(os.path.abspath(__file__))
 KIT_FILES = frozenset({"check.py", "play.py", "bots", "harness", "README.md", "requirements.txt",
-                       "__pycache__", "vendor"})
+                       "__pycache__", "vendor",
+                       # a git clone of the starter repo, and local tooling
+                       ".git", ".gitignore", ".gitattributes", ".venv", "venv", ".vscode",
+                       ".idea", ".DS_Store"})
 SLOW_MOVE = 5.0
 REMINDER = "The tournament runs Python 3.12 in a sandbox: no network, no file writes, 512 MB, 1 CPU."
 

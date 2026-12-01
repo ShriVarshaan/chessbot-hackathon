@@ -190,3 +190,41 @@ def test_check_labels_your_bot():
     r = run(CHECK, BOTS / "greedy_bot")
     assert "Game 1: your bot (W)" in r.stdout
     assert "Game 2: random_bot (W)" in r.stdout
+
+
+def test_check_passes_inside_a_git_clone_of_the_kit(tmp_path):
+    """Participants may `git clone` the starter repo: .git, dotfiles and a venv are ignored."""
+    import shutil
+    import subprocess
+    import sys
+    from pathlib import Path
+    kit = Path(__file__).resolve().parents[2] / "starter_kit"
+    clone = tmp_path / "clone"
+    shutil.copytree(kit, clone, ignore=shutil.ignore_patterns("__pycache__"))
+    (clone / ".git" / "objects").mkdir(parents=True)
+    (clone / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+    (clone / ".gitignore").write_text("__pycache__/\n")
+    (clone / ".gitattributes").write_text("* text=auto\n")
+    (clone / "venv" / "bin").mkdir(parents=True)
+    (clone / "venv" / "pyvenv.cfg").write_text("home = x\n")
+    r = subprocess.run([sys.executable, str(clone / "check.py")], cwd=clone,
+                       capture_output=True, text=True, timeout=300)
+    assert r.returncode == 0, r.stdout[-2000:]
+    assert "PASS" in r.stdout
+
+
+def test_import_skips_git_clutter(tmp_path):
+    from arena.checker import import_submission
+    from arena.config import load_config
+    from arena.store import Store
+    src = tmp_path / "sub"
+    (src / ".git").mkdir(parents=True)
+    (src / ".git" / "HEAD").write_text("x")
+    (src / ".gitignore").write_text("x")
+    (src / "bot.py").write_text("import chess\n")
+    cfg = load_config(None)
+    cfg["run"]["submissions_dir"] = str(tmp_path / "subs")
+    store = Store(tmp_path / "res")
+    d = import_submission(src, "t1", "T1", store, cfg)
+    store.close()
+    assert sorted(p.name for p in d.iterdir()) == ["bot.py"]

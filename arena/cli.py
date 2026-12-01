@@ -12,6 +12,8 @@ no network admin surface.
     rerun GAME_ID [--force]
     dq TEAM --reason TEXT [--void]
     export [--out DIR]                   standings / bracket / games as CSV + JSON
+    import ZIP|DIR --team ID [--name N]  copy a submission in and register the team
+    check [TEAM ...] [--parallel N]      static rules + 2 sandboxed smoke games -> reports
 """
 from __future__ import annotations
 
@@ -310,6 +312,55 @@ def cmd_export(args, cfg) -> int:
     return 0
 
 
+def cmd_import(args, cfg) -> int:
+    from arena.checker import SubmissionError, import_submission
+    store = _open(args, cfg, must_exist=False)
+    try:
+        d = import_submission(args.src, args.team, args.name or args.team, store, cfg)
+    except SubmissionError as exc:
+        print(f"REJECTED {args.team}: {one_line(exc, 300)}", file=sys.stderr)
+        return 1
+    print(f"imported {args.team} into {d}; next: python -m arena check {args.team}")
+    return 0
+
+
+def cmd_check(args, cfg) -> int:
+    from arena.checker import check_all
+    store = _open(args, cfg)
+    known = {t.team_id for t in store.teams()}
+    unknown = [t for t in args.teams if t not in known]
+    if unknown:
+        raise SystemExit(f"error: unknown team(s): {', '.join(unknown)}")
+    factory = sweeper = None
+    if args.unsafe_no_sandbox:
+        print("WARNING: --unsafe-no-sandbox runs bots as plain processes on this machine. "
+              "Development only; never with untrusted code.", file=sys.stderr)
+        factory, sweeper = _PlainFactory(), _no_sweep
+    if args.allow_unchecked:
+        print("WARNING: --allow-unchecked admits bots that break the static rules "
+              "(dry runs only).", file=sys.stderr)
+    single = len(args.teams) == 1
+
+    def show(rep) -> None:
+        if single:
+            print(rep.to_text())
+        else:
+            first = rep.to_text().splitlines()[0]
+            print(f"{_stamp()} {first}", flush=True)
+
+    reps = check_all(store, cfg, parallel=args.parallel, transport_factory=factory,
+                     allow_unchecked=args.allow_unchecked, team_ids=args.teams or None,
+                     on_report=show, sweeper=sweeper)
+    if not reps:
+        print("nothing to check: import submissions first")
+        return 1
+    bad = [r.team_id for r in reps if not r.ok]
+    print(f"{len(reps) - len(bad)}/{len(reps)} passed"
+          + (f"; failed: {', '.join(bad)}" if bad else "")
+          + f". Reports to paste back: {store.dir / 'checks'}/<team>.txt")
+    return 1 if bad else 0
+
+
 # ----------------------------------------------------------------------------- parser
 
 def _parallel(text: str) -> int:
@@ -360,6 +411,20 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("export", help="write standings/bracket/games CSV + JSON")
     p.add_argument("--out", help="output dir (default <results>/export)")
     p.set_defaults(func=cmd_export)
+
+    p = sub.add_parser("import", help="copy a submission (zip or folder) in and register it")
+    p.add_argument("src")
+    p.add_argument("--team", required=True, help="team id: a-z, 0-9 and -, up to 32 chars")
+    p.add_argument("--name", help="display name (default: the team id)")
+    p.set_defaults(func=cmd_import)
+
+    p = sub.add_parser("check", help="static rules + sandboxed smoke games for teams")
+    p.add_argument("teams", nargs="*", help="team ids (default: every imported team)")
+    p.add_argument("--parallel", type=_parallel, default=2, help="checks at once (default 2)")
+    p.add_argument("--allow-unchecked", action="store_true",
+                   help="dry runs only: play the smoke games even with rule findings")
+    p.add_argument("--unsafe-no-sandbox", action="store_true", help=argparse.SUPPRESS)
+    p.set_defaults(func=cmd_check)
     return ap
 
 

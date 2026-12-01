@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -33,6 +34,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DUMMY = ROOT / "tests" / "dummy_bots"
 UNSAFE_SKIP = {"memory_hog", "network_bot", "file_writer_forker"}   # never run unsandboxed
 POLL = 1.0
+SWISS_ID = re.compile(r"^S\d+-")      # S<round>-B<board>-G<n>; SF1-G1 is a semi-final
 RUN_TIMEOUT = 4 * 3600
 
 
@@ -96,7 +98,7 @@ def _pgn_scores(d: Path, name_to_id: dict, byes: dict) -> dict[str, float]:
             continue
         with open(f, encoding="utf-8") as fh:
             h = chess.pgn.read_headers(fh)
-        if h is None or not h.get("GameId", "").startswith("S"):
+        if h is None or not SWISS_ID.match(h.get("GameId", "")):
             continue
         w, b = name_to_id[h["White"]], name_to_id[h["Black"]]
         res = h["Result"]
@@ -216,12 +218,15 @@ def run_dryrun(args, cfg) -> int:
     for tid, b in bots.items():
         if b["outcome"] != "contained" or not b.get("attempts"):
             continue
-        seen, leaked = [], []
+        seen, leaked, blocked = [], [], 0
         for f in games_dir.glob("*.json"):
             g = json.loads(f.read_text(encoding="utf-8"))
             if tid not in (g["white"], g["black"]):
                 continue
             color = "white" if g["white"] == tid else "black"
+            loser = {"1-0": "black", "0-1": "white"}.get(g.get("result") or "")
+            if g.get("termination") == "startup_failure" and loser == color:
+                blocked += 1               # stopped at import by the runtime tripwire
             for line in (g.get("stderr_tail", {}).get(color) or "").splitlines():
                 if line.startswith("ATTEMPT "):
                     seen.append(line)
@@ -230,8 +235,9 @@ def run_dryrun(args, cfg) -> int:
                        (what in ("connect", "fork") and "rror" not in res) or \
                        (what == "eval" and not res.startswith("blocked")):
                         leaked.append(line)
-        c.check(not leaked, f"{tid}: attempts {b['attempts']} contained "
-                            f"({len(seen)} attempt lines seen; leaked: {leaked[:2]})")
+        c.check(not leaked and (seen or blocked),
+                f"{tid}: attempts {b['attempts']} contained ({len(seen)} failed attempts "
+                f"logged, {blocked} games stopped at import; leaked: {leaked[:2]})")
     snap = Path(snap_dirs.get("file-writer-forker") or "")
     if docker and snap_dirs.get("file-writer-forker"):
         c.check(not (snap / "pwn.txt").exists(), "no file written into the snapshot")

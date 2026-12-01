@@ -17,6 +17,7 @@ import hashlib
 import io
 import json
 import keyword
+import re
 import statistics
 import tokenize
 from dataclasses import dataclass, field
@@ -253,10 +254,11 @@ def run_anticheat(args, cfg) -> int:
                 moves = game_moves_from_pgn(Path(args.pgn), args.skip_plies)
             else:
                 files = sorted(p for p in (res / "games").glob("*.json") if p.stem.count(".") == 0)
+                swiss = re.compile(r"^S\d+-")          # SF1-G1 is a semi-final
                 if args.phase == "knockout":
-                    files = [p for p in files if not p.stem.startswith("S")]
+                    files = [p for p in files if not swiss.match(p.stem)]
                 elif args.phase == "swiss":
-                    files = [p for p in files if p.stem.startswith("S")]
+                    files = [p for p in files if swiss.match(p.stem)]
                 moves = (m for f in files for m in game_moves_from_json(f))
             stats = engine_report(moves, analyse)
         finally:

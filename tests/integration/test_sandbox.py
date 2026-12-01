@@ -168,6 +168,21 @@ def test_scoped_sweep_adds_the_run_label(tmp_path):
 
 
 @posix_only
+def test_game_scoped_sweep_adds_run_and_game_labels(tmp_path):
+    docker, calls = fake_docker(tmp_path, ps=["c1 arena-r-G1-w\n", ""])
+    assert sweep("run42", docker_cmd=docker, game_id="S1-P1-G1") == ["arena-r-G1-w"]
+    for call in (c for c in calls() if c[0] == "ps"):
+        filters = [b for a, b in zip(call, call[1:]) if a == "--filter"]
+        assert filters == ["label=arena.managed=1", "label=arena.run=run42",
+                           "label=arena.game=S1-P1-G1"], call
+
+
+def test_game_scoped_sweep_requires_the_run():
+    with pytest.raises(ValueError):
+        sweep(game_id="S1-P1-G1")
+
+
+@posix_only
 def test_sweep_reports_only_confirmed_removals(tmp_path):
     docker, _ = fake_docker(tmp_path, ps=["c1 arena-a-w\nc2 arena-b-w\n", "c2\n"])
     assert sweep(docker_cmd=docker) == ["arena-a-w"]           # c2 is still there

@@ -391,6 +391,13 @@ class Store:
             q += " WHERE voided=0"
         return [_res_from_json(r[0]) for r in self._read(q + " ORDER BY id")]
 
+    def unclaim(self, game_id: str) -> bool:
+        """RUNNING -> QUEUED without touching the retry count (pause --now, shutdown): the
+        game was stopped by the organiser, not by a fault. False if it was not running."""
+        cur = self._write("UPDATE games SET status=? WHERE game_id=? AND status=?",
+                          (GameStatus.QUEUED.value, game_id, GameStatus.RUNNING.value))
+        return cur.rowcount == 1
+
     def requeue_running(self) -> int:
         cur = self._write("UPDATE games SET status=? WHERE status=?",
                           (GameStatus.QUEUED.value, GameStatus.RUNNING.value))

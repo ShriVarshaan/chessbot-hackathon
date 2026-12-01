@@ -107,8 +107,10 @@ def _docker(docker_cmd: str, *args: str, timeout: float = DOCKER_TIMEOUT):
         return None
 
 
-def sweep(run_id: str | None = None, docker_cmd: str = "docker") -> list[str]:
-    """Force-remove every container labelled arena.managed=1 (and arena.run=<run_id> if given).
+def sweep(run_id: str | None = None, docker_cmd: str = "docker",
+          game_id: str | None = None) -> list[str]:
+    """Force-remove every container labelled arena.managed=1 (and arena.run=<run_id>, and
+    arena.game=<game_id>, if given; game_id requires run_id).
 
     The only bulk cleanup path. Never prunes and never touches unlabelled containers: the
     selection is the label filter, and removal goes by the container IDs it returned. Returns
@@ -117,8 +119,12 @@ def sweep(run_id: str | None = None, docker_cmd: str = "docker") -> list[str]:
     machine (a live tournament's too): use it only at startup/resume.
     """
     args = ["ps", "-a", "--filter", "label=arena.managed=1"]
+    if game_id is not None and run_id is None:
+        raise ValueError("sweep(game_id=...) needs run_id too")
     if run_id is not None:
         args += ["--filter", f"label=arena.run={_label_value('run_id', run_id)}"]
+    if game_id is not None:
+        args += ["--filter", f"label=arena.game={_label_value('game_id', game_id)}"]
     listed = _docker(docker_cmd, *args, "--format", "{{.ID}} {{.Names}}")
     if listed is None or listed.returncode != 0:
         raise InfraError(f"docker ps failed: {(listed.stderr if listed else '').strip()[:300]}")

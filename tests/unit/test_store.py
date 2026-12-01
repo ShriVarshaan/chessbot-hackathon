@@ -368,3 +368,18 @@ def test_crash_after_pgn_append_before_detail_json(tmp_path, monkeypatch):
     s2.record_result(result("G1-G1"), "second\n", {"v": 2})
     assert (tmp_path / "pgn" / "G1-G1.pgn").read_text() == "second\n"
     assert s2.games()[0][1] is GameStatus.DONE
+
+
+def test_unclaim_returns_a_running_game_to_the_queue_without_a_retry(tmp_path):
+    s = Store(tmp_path)
+    s.add_games([spec("S1-P1-G1")])
+    [g] = s.claim_next()
+    assert s.mark_aborted(g.game_id, "infra") is GameStatus.QUEUED     # retries = 1
+    s.claim_next()
+    assert s.unclaim("S1-P1-G1") is True
+    assert s.games()[0][1] is GameStatus.QUEUED
+    assert s.unclaim("S1-P1-G1") is False                               # not running now
+    s.claim_next()
+    assert s.mark_aborted("S1-P1-G1", "infra") is GameStatus.QUEUED     # retries = 2, still ok
+    s.claim_next()
+    assert s.mark_aborted("S1-P1-G1", "infra") is GameStatus.NEEDS_ADMIN

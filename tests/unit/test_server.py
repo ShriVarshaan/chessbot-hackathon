@@ -221,3 +221,22 @@ def test_sink_never_raises():
     s.sink("layout", {"no": "parallel"})
     s.sink("move", {"slot": "x"})
     s.sink("game_start", {})
+
+
+def test_connection_cap_and_idle_timeout():
+    srv = DisplayServer(lambda: SNAP, port=0, max_connections=3)
+    srv.start()
+    try:
+        idle = [socket.create_connection(("127.0.0.1", srv.port), timeout=5) for _ in range(3)]
+        time.sleep(0.3)
+        extra = socket.create_connection(("127.0.0.1", srv.port), timeout=5)
+        extra.sendall(b"GET /api/state HTTP/1.1\r\nHost: x\r\n\r\n")
+        assert extra.recv(100) == b""             # closed at once: over the cap
+        extra.close()
+        for s in idle:
+            s.close()
+        time.sleep(0.3)
+        r, _ = get(srv, "/api/state")            # slots freed again
+        assert r.status == 200
+    finally:
+        srv.stop()

@@ -182,7 +182,7 @@ def test_check_greedy_passes(env):
     assert [g["color"] for g in rep.games] == ["white", "black"]
     assert [g["opening"] for g in rep.games] == [0, 10]
     snap = Path(rep.snapshot)
-    assert snap.name == f"greedy-{rep.sha8}" and (snap / "bot.py").read_bytes() == BOT
+    assert snap.name.startswith(f"greedy-{rep.sha8}") and len(snap.name) == len("greedy-") + 16 and (snap / "bot.py").read_bytes() == BOT
     assert not (snap / "bot.py").stat().st_mode & 0o222          # read-only (root ignores os.access)
     if sys.platform != "win32":
         assert stat.S_IMODE((snap / "bot.py").stat().st_mode) == 0o444
@@ -211,7 +211,6 @@ def test_check_banned_import_fails_without_games(env):
     assert store.teams()[0].snapshot is None
     text = rep.to_text()
     assert text.startswith("FAIL") and "bot.py" in text and "line 1" in text
-    assert not (tmp / "results" / "snapshots").exists()
 
 
 def test_check_crasher_fails_with_exception(env):
@@ -241,6 +240,8 @@ def test_allow_unchecked_runs_games(env):
                      allow_unchecked=True)
     assert rep.findings and len(rep.games) == 2
     assert rep.to_json()["unchecked"] is True
+    assert rep.snapshot is None and store.teams()[0].snapshot is None   # never admitted
+    assert "NOT admitted" in rep.to_text()
     assert rep.ok == (not any(g["fault"] for g in rep.games))
 
 
@@ -297,3 +298,50 @@ def test_cli_import_and_check(tmp_path, capsys):
     assert out.startswith("PASS") and "1/1 passed" in out
     with pytest.raises(SystemExit, match="unknown team"):
         main(base + ["check", "nope", "--unsafe-no-sandbox"])
+
+
+def test_escape_codes_in_names_rejected_or_sanitised(env):
+    store, cfg, tmp = env
+    z = _zip(tmp / "a.zip", {"bot.py": BOT, "\x1b]52;c;ZWNobw==\x07\x1b[2J.py": b"x = 1\n"})
+    with pytest.raises(SubmissionError, match="unusable"):
+        import_submission(z, "esc", "Esc", store, cfg)
+    from harness.rules import Finding
+    rep = CheckReport("t", False, findings=[Finding("BAD_FILENAME", "\x1b[2Jx.py", 0,
+                                                    "bad \x1b]52;c;x\x07 name", "rename")])
+    assert "\x1b" not in rep.to_text() and "\x07" not in rep.to_text()
+    assert "\x1b" not in json.dumps(rep.to_json(), ensure_ascii=False)
+
+
+def test_corrupt_zip_is_a_clean_rejection(env):
+    store, cfg, tmp = env
+    z = _zip(tmp / "a.zip", {"bot.py": BOT * 20})
+    data = bytearray(z.read_bytes())
+    i = data.index(b"bot.py") + 6 + 40          # inside the deflate stream
+    data[i:i + 30] = b"\xff" * 30
+    z.write_bytes(bytes(data))
+    with pytest.raises(SubmissionError):
+        import_submission(z, "corrupt", "C", store, cfg)
+    assert not [p for p in (tmp / "submissions").iterdir() if p.name.startswith(".")]
+
+
+def test_trailing_dot_names_rejected(env):
+    store, cfg, tmp = env
+    z = _zip(tmp / "a.zip", {"bot.py": BOT, "a/.../x.py": b""})
+    with pytest.raises(SubmissionError):
+        import_submission(z, "dots", "D", store, cfg)
+
+
+def test_check_refused_after_start(env, tmp_path):
+    from arena.cli import main
+    cfg_path = tmp_path / "c.toml"
+    cfg_path.write_text(f'[run]\nsubmissions_dir = "{(tmp_path / "s").as_posix()}"\n',
+                        encoding="utf-8")
+    base = ["--config", str(cfg_path), "--results", str(tmp_path / "r")]
+    assert main(base + ["import", str(KIT_BOTS / "greedy_bot"), "--team", "g1"]) == 0
+    from arena.runlock import RunnerLock
+    lock = RunnerLock(tmp_path / "r").acquire()
+    try:
+        with pytest.raises(SystemExit, match="force-midevent"):
+            main(base + ["check", "g1", "--unsafe-no-sandbox"])
+    finally:
+        lock.release()

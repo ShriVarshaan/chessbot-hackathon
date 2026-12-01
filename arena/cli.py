@@ -381,6 +381,36 @@ def cmd_check(args, cfg) -> int:
         print("WARNING: --allow-unchecked admits bots that break the static rules "
               "(dry runs only).", file=sys.stderr)
     single = len(args.teams) == 1
+    # A check must not share CPUs with live games, nor swap a team's code mid-event (PLAN 2.2).
+    phase = Tournament(store, cfg).phase()
+    first_cpu, parallel = 1, args.parallel
+    lock = None
+    try:
+        lock = RunnerLock(store.dir).acquire()
+    except RunnerLocked:
+        lock = None
+    if (lock is None or phase != "setup") and not args.force_midevent:
+        if lock is not None:
+            lock.release()
+        raise SystemExit("error: the tournament has started (or a runner is live): a check now "
+                         "would share CPUs with live games and change a team's code for its "
+                         "later games. Use --force-midevent if that is really intended.")
+    if factory is None:                        # sandbox: clamp to Docker's CPUs
+        from arena.sandbox.cpus import available_cpus
+        ncpu = available_cpus()
+        if args.force_midevent and phase != "setup":
+            live = store.get_control()["parallel"] or cfg["run"]["parallel"]
+            first_cpu = 1 + live               # CPUs above the tournament's slots
+        room = ncpu - first_cpu
+        if room < 1:
+            if lock is not None:
+                lock.release()
+            raise SystemExit(f"error: no spare CPU for checks (Docker has {ncpu}, CPUs "
+                             f"0..{first_cpu - 1} are taken)")
+        parallel = min(parallel, room)
+    if args.force_midevent and phase != "setup":
+        print("WARNING: mid-event check: a PASS changes this team's code for its later games.",
+              file=sys.stderr)
 
     def show(rep) -> None:
         if single:
@@ -389,9 +419,13 @@ def cmd_check(args, cfg) -> int:
             first = rep.to_text().splitlines()[0]
             print(f"{_stamp()} {first}", flush=True)
 
-    reps = check_all(store, cfg, parallel=args.parallel, transport_factory=factory,
-                     allow_unchecked=args.allow_unchecked, team_ids=args.teams or None,
-                     on_report=show, sweeper=sweeper)
+    try:
+        reps = check_all(store, cfg, parallel=parallel, transport_factory=factory,
+                         allow_unchecked=args.allow_unchecked, team_ids=args.teams or None,
+                         on_report=show, sweeper=sweeper, first_cpu=first_cpu)
+    finally:
+        if lock is not None:
+            lock.release()
     if not reps:
         print("nothing to check: import submissions first")
         return 1
@@ -557,7 +591,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("teams", nargs="*", help="team ids (default: every imported team)")
     p.add_argument("--parallel", type=_parallel, default=2, help="checks at once (default 2)")
     p.add_argument("--allow-unchecked", action="store_true",
-                   help="dry runs only: play the smoke games even with rule findings")
+                   help="play the smoke games even with rule findings (never admits the team)")
+    p.add_argument("--force-midevent", action="store_true",
+                   help="check after the tournament started (uses CPUs above the live slots)")
     p.add_argument("--unsafe-no-sandbox", action="store_true", help=argparse.SUPPRESS)
     p.set_defaults(func=cmd_check)
 

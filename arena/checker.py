@@ -21,7 +21,9 @@ import sys
 import threading
 import time
 import uuid
+import lzma
 import zipfile
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -42,6 +44,7 @@ SKIP_NAMES = frozenset({"__pycache__", "__MACOSX", ".DS_Store", "Thumbs.db", ".g
 REMINDER = ("Reminder: the tournament sandbox runs Python 3.12 with no network, no file writes, "
             "512 MB of memory and 1 CPU.")
 TEXT_CAP = 12000          # characters of the paste-to-team report
+MAX_FINDINGS = 200        # findings listed in a report (the count is always given)
 STDERR_LINES = 15
 CHUNK = 64 * 1024
 _TEAM_ID = re.compile(r"^[a-z0-9-]{1,32}$")
@@ -69,8 +72,10 @@ class CheckReport:
     def to_json(self) -> dict:
         out = {"team_id": self.team_id, "ok": self.ok, "sha8": self.sha8,
                "snapshot": self.snapshot,
-               "findings": [{"rule": f.rule, "path": f.path, "line": f.line,
-                             "message": f.message, "hint": f.hint} for f in self.findings],
+               "findings": [{"rule": f.rule, "path": _t(f.path), "line": f.line,
+                             "message": _t(f.message), "hint": _t(f.hint)}
+                            for f in self.findings[:MAX_FINDINGS]],
+               "findings_total": len(self.findings),
                "games": self.games, "checked_at": time.strftime("%Y-%m-%d %H:%M:%S")}
         if self.unchecked:
             out["unchecked"] = True
@@ -82,7 +87,8 @@ class CheckReport:
         lines = [f"{'PASS' if self.ok else 'FAIL'}: submission check for team "
                  f"{self.team_id} (code {self.sha8 or 'n/a'})"]
         if self.unchecked:
-            lines.append("(dry run: static findings were ignored with --allow-unchecked)")
+            lines.append("(dry run: static findings were ignored with --allow-unchecked; "
+                         "this submission is NOT admitted to the tournament)")
         if self.error:
             lines.append(f"The check could not finish because of an organiser-side problem "
                          f"(not your fault): {self.error}")
@@ -90,14 +96,14 @@ class CheckReport:
             lines.append("")
             lines.append(f"Rule problems ({len(self.findings)}):")
             by_file: dict[str, list[Finding]] = {}
-            for f in self.findings:
-                by_file.setdefault(f.path, []).append(f)
+            for f in self.findings[:MAX_FINDINGS]:
+                by_file.setdefault(_t(f.path), []).append(f)
             for path, items in by_file.items():
                 lines.append(f"  {path}")
                 for f in sorted(items, key=lambda f: f.line):
                     where = f"line {f.line}: " if f.line else ""
-                    lines.append(f"    {where}{f.message}")
-                    lines.append(f"      fix: {f.hint}")
+                    lines.append(f"    {where}{_t(f.message)}")
+                    lines.append(f"      fix: {_t(f.hint)}")
             if not self.games:
                 lines.append("No games were played. Fix the problems above and resubmit.")
         for g in self.games:
@@ -129,6 +135,11 @@ def _dirs(store: Store, cfg: dict) -> tuple[Path, Path]:
     return Path(cfg["run"]["submissions_dir"]), Path(store.dir)
 
 
+def _t(text, limit: int = 300) -> str:
+    """Team-controlled text (file names end up in findings) as one safe line."""
+    return clean_bot_text(text, limit).replace("\n", " ").replace("\t", " ")
+
+
 def _check_team_id(team_id: str) -> None:
     if not _TEAM_ID.match(team_id or ""):
         raise SubmissionError(f"bad team id {team_id!r}: use 1-32 characters of a-z, 0-9 and -")
@@ -148,7 +159,7 @@ def _safe_parts(name: str) -> list[str]:
     parts = [p for p in raw.split("/") if p not in ("", ".")]
     if any(p == ".." for p in parts):
         raise SubmissionError(f"zip entry {name!r} points outside the submission ('..')")
-    if any(":" in p or "\0" in p for p in parts):
+    if any(":" in p or not p.isprintable() or p.endswith((".", " ")) for p in parts):
         raise SubmissionError(f"zip entry {name!r} has an unusable name")
     return parts
 
@@ -171,7 +182,10 @@ def _extract_zip(src: Path, dest: Path, max_files: int, max_bytes: int) -> None:
             if not parts or any(p in SKIP_NAMES for p in parts):
                 continue
             if info.is_dir():
-                (dest.joinpath(*parts)).mkdir(parents=True, exist_ok=True)
+                try:
+                    (dest.joinpath(*parts)).mkdir(parents=True, exist_ok=True)
+                except OSError as exc:
+                    raise SubmissionError(f"zip entry {info.filename!r}: {exc}") from None
                 continue
             if parts[-1].lower().endswith((".zip", ".jar", ".whl", ".egg")):
                 raise SubmissionError(f"zip entry {info.filename!r} is a nested archive")
@@ -179,7 +193,10 @@ def _extract_zip(src: Path, dest: Path, max_files: int, max_bytes: int) -> None:
             if files > max_files:
                 raise SubmissionError(f"zip has more than {max_files} files")
             target = dest.joinpath(*parts)
-            target.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                raise SubmissionError(f"zip entry {info.filename!r}: {exc}") from None
             if target.exists():
                 raise SubmissionError(f"zip entry {info.filename!r} appears twice")
             try:
@@ -198,7 +215,8 @@ def _extract_zip(src: Path, dest: Path, max_files: int, max_bytes: int) -> None:
                             raise SubmissionError(
                                 f"zip unpacks to more than {max_bytes} bytes (limit)")
                         fout.write(chunk)
-            except (zipfile.BadZipFile, RuntimeError, NotImplementedError, EOFError) as exc:
+            except (zipfile.BadZipFile, RuntimeError, NotImplementedError, EOFError,
+                    zlib.error, lzma.LZMAError, OSError) as exc:
                 raise SubmissionError(f"cannot read zip entry {info.filename!r}: {exc}") from None
 
 
@@ -215,8 +233,10 @@ def _copy_tree(src: Path, dest: Path, max_files: int, max_bytes: int) -> None:
         for e in entries:
             if e.name in SKIP_NAMES:
                 continue
-            if e.is_symlink():
+            if e.is_symlink() or _is_junction(e.path):
                 raise SubmissionError(f"{Path(e.path).relative_to(src)} is a symlink")
+            if not e.name.isprintable():
+                raise SubmissionError(f"{e.name!r} has an unusable name")
             if e.is_dir(follow_symlinks=False):
                 stack.append((Path(e.path), d / e.name))
             elif e.is_file(follow_symlinks=False):
@@ -228,6 +248,11 @@ def _copy_tree(src: Path, dest: Path, max_files: int, max_bytes: int) -> None:
                     shutil.copyfileobj(fin, fout)
             else:
                 raise SubmissionError(f"{Path(e.path).relative_to(src)} is not a regular file")
+
+
+def _is_junction(path) -> bool:
+    """NTFS junctions aren't symlinks to os.path.islink but are followed like them."""
+    return bool(getattr(os.path, "isjunction", lambda _p: False)(path))
 
 
 def _unwrap(root: Path) -> Path:
@@ -281,9 +306,12 @@ def import_submission(src: str | Path, team_id: str, name: str, store: Store,
         except TournamentError as exc:
             raise SubmissionError(str(exc)) from None
         final = subs / team_id
+        old = subs / f".old-{team_id}-{uuid.uuid4().hex[:8]}"
         if final.exists():
-            _rmtree(final)
+            os.replace(final, old)         # a concurrent check never sees a half-deleted dir
         os.replace(root, final)
+        if old.exists():
+            _rmtree(old)
     finally:
         if tmp.exists():
             _rmtree(tmp)
@@ -299,7 +327,8 @@ def _files(root: Path) -> list[tuple[str, Path]]:
     out = []
     for dirpath, dirnames, filenames in os.walk(root):          # followlinks=False
         dirnames[:] = sorted(d for d in dirnames if d not in SKIP_NAMES
-                             and not os.path.islink(os.path.join(dirpath, d)))
+                             and not os.path.islink(os.path.join(dirpath, d))
+                             and not _is_junction(os.path.join(dirpath, d)))
         for fn in filenames:
             p = Path(dirpath) / fn
             if fn in SKIP_NAMES or p.is_symlink() or not p.is_file():
@@ -321,10 +350,13 @@ def make_snapshot(src: str | Path, snapshots: Path, prefix: str) -> tuple[Path, 
     """Immutable copy at <snapshots>/<prefix>-<sha8>/ (world-readable, read-only).
     Idempotent: an existing snapshot with the same hash is reused."""
     src = Path(src)
-    sha8 = content_hash(src)[:8]
-    dest = snapshots / f"{prefix}-{sha8}"
-    if dest.is_dir():
+    full = content_hash(src)
+    sha8 = full[:8]
+    dest = snapshots / f"{prefix}-{full[:16]}"
+    if dest.is_dir() and content_hash(dest) == full:
         return dest, sha8
+    if dest.is_dir():
+        raise RuntimeError(f"snapshot {dest} exists with different content")
     snapshots.mkdir(parents=True, exist_ok=True)
     tmp = snapshots / f".tmp-{prefix}-{uuid.uuid4().hex[:8]}"
     try:
@@ -482,15 +514,15 @@ def check_team(team_id: str, store: Store, cfg: dict, transport_factory=None,
                                    "Run `python -m arena import <zip|folder> --team "
                                    f"{team_id}` first.")]
         return _finish(report, store, results)
-    report.sha8 = content_hash(sub)[:8]
-    report.findings = check_submission(sub, extra_allowed=ck["extra_allowed_modules"],
+    # Snapshot first, then judge the snapshot: what is checked is exactly what would run.
+    snaps = results / "snapshots"
+    snap, report.sha8 = make_snapshot(sub, snaps, team_id)
+    report.findings = check_submission(snap, extra_allowed=ck["extra_allowed_modules"],
                                        max_total_bytes=ck["max_total_bytes"],
                                        max_files=ck["max_files"])
     if report.findings and not allow_unchecked:
         return _finish(report, store, results)
     report.unchecked = bool(report.findings)
-    snaps = results / "snapshots"
-    snap, report.sha8 = make_snapshot(sub, snaps, team_id)
     rnd, _ = make_snapshot(RANDOM_BOT, snaps, "_random_bot")
     for p in (snap, rnd):
         _seal_root(p)
@@ -517,7 +549,7 @@ def check_team(team_id: str, store: Store, cfg: dict, transport_factory=None,
     if aborted and not report.error:
         report.error = aborted[0]["detail"]
     report.ok = not any(g.get("fault") for g in report.games) and not aborted
-    if report.ok:
+    if report.ok and not report.unchecked:     # --allow-unchecked never admits a team
         report.snapshot = str(snap.resolve())
         store.set_snapshot(team_id, report.snapshot)
     return _finish(report, store, results)
@@ -539,8 +571,8 @@ def _finish(report: CheckReport, store: Store, results: Path) -> CheckReport:
 
 def check_all(store: Store, cfg: dict, parallel: int = 2, transport_factory=None,
               allow_unchecked: bool = False, team_ids: list[str] | None = None,
-              on_report=None, sweeper=None) -> list[CheckReport]:
-    """Check several teams concurrently, one CPU slot each (CPUs 1..parallel)."""
+              on_report=None, sweeper=None, first_cpu: int = 1) -> list[CheckReport]:
+    """Check several teams concurrently, one CPU slot each (CPUs first_cpu..+parallel-1)."""
     from arena.sandbox.cpus import CpuSlots
     subs, _ = _dirs(store, cfg)
     if team_ids is None:
@@ -549,7 +581,7 @@ def check_all(store: Store, cfg: dict, parallel: int = 2, transport_factory=None
         transport_factory = _default_factory()
         if sweeper is None:
             from arena.sandbox.docker_transport import sweep as sweeper
-    slots = CpuSlots(max(1, min(parallel, len(team_ids) or 1)))
+    slots = CpuSlots(max(1, min(parallel, len(team_ids) or 1)), reserve=first_cpu)
     lock = threading.Lock()
 
     def one(tid: str) -> CheckReport:

@@ -26,6 +26,8 @@ from urllib.parse import unquote, urlsplit
 WEB_ROOT = Path(__file__).resolve().parent / "web"
 PING_EVERY = 15.0
 MAX_REQUEST_LINE = 8192
+MAX_CONNECTIONS = 64      # browsers on the LAN; anything beyond is closed at once
+SOCKET_TIMEOUT = 10.0     # idle/stalled sockets (request read, SSE write) are dropped
 CSP = "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
 _MIME = {".svg": "image/svg+xml", ".js": "text/javascript; charset=utf-8",
          ".css": "text/css; charset=utf-8", ".html": "text/html; charset=utf-8",
@@ -59,14 +61,42 @@ class _Client:
             pass
 
 
+class _CappedServer(ThreadingHTTPServer):
+    """At most MAX_CONNECTIONS handler threads: idle sockets can't exhaust the referee
+    process's threads or file descriptors (it shares them with the tournament)."""
+    daemon_threads = True
+
+    def __init__(self, *a, max_connections: int = MAX_CONNECTIONS, **kw):
+        self._slots = threading.BoundedSemaphore(max_connections)
+        super().__init__(*a, **kw)
+
+    def process_request(self, request, client_address):
+        if not self._slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
+
+
 class DisplayServer:
     def __init__(self, snapshot_fn: Callable[[], dict] | None = None, host: str = "127.0.0.1",
-                 port: int = 8000, web_root: str | Path = WEB_ROOT, max_queue: int = 1000):
+                 port: int = 8000, web_root: str | Path = WEB_ROOT, max_queue: int = 1000,
+                 max_connections: int = MAX_CONNECTIONS):
         self.snapshot_fn = snapshot_fn
         self.host = host
         self.port = port
         self.web_root = Path(web_root).resolve()
         self.max_queue = max_queue
+        self.max_connections = max_connections
         self._lock = threading.Lock()
         self._clients: list[_Client] = []
         self._state = empty_state()
@@ -77,8 +107,8 @@ class DisplayServer:
     # ------------------------------------------------------------------ lifecycle
     def start(self) -> None:
         self.refresh()
-        self._httpd = ThreadingHTTPServer((self.host, self.port), _make_handler(self))
-        self._httpd.daemon_threads = True
+        self._httpd = _CappedServer((self.host, self.port), _make_handler(self),
+                                    max_connections=self.max_connections)
         self.port = self._httpd.server_address[1]
         self._thread = threading.Thread(target=self._httpd.serve_forever,
                                         kwargs={"poll_interval": 0.2}, daemon=True,
@@ -212,6 +242,7 @@ class DisplayServer:
 def _make_handler(server: DisplayServer):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        timeout = SOCKET_TIMEOUT
         server_version = "arena"
         sys_version = ""
 

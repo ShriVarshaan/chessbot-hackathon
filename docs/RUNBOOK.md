@@ -62,7 +62,9 @@ arena check team-rocket
 - **`check`** runs the static rules, then 2 sandboxed games against `random_bot` (40-ply cap).
   - The paste-back report is `results/checks/<team>.txt`. It starts with **PASS** or **FAIL** and explains every problem in plain words.
   - Only a **PASS** registers the snapshot the tournament will use: `results/snapshots/<team>-<hash>/`, read-only.
-- **Re-submission:** `import` again, then `check` again. The tournament always plays the last snapshot that **passed**. A failing re-submission leaves the previous passing one in place; tell the team.
+- **Re-submission (before `start`):** `import` again, then `check` again. The tournament always plays the last snapshot that **passed**. A failing re-submission leaves the previous passing one in place; tell the team.
+- **After `start`, submissions are frozen.** `check` refuses to run once the tournament has started or while a runner is live, because a check would share CPUs with live games and change a team's code mid-event. `--force-midevent` overrides this, for example to fix an organiser mistake. It runs the check on CPUs above the live slots, and a PASS changes that team's code for its later games.
+- **`--allow-unchecked`** plays the smoke games despite rule findings, to see what a bot would do. It **never admits** the team.
 - **Check everything at once:** `arena check --parallel 2` checks every imported team.
 - **Status:** `arena status` shows the registered teams. `start` refuses to run while any team lacks a passing snapshot; either fix that team or `dq` it.
 
@@ -74,7 +76,9 @@ arena start --parallel 4          # blocks; prints one line per game start / end
 
 - Open **http://localhost:8000** in the Windows browser and press F11.
   - Tabs: Boards / Standings / Bracket. Keys 1, 2 and 3 switch tabs too.
-  - For a second screen on the LAN: `arena start --host 0.0.0.0`, then open `http://<laptop-ip>:8000`. Allow it through the Windows firewall and WSL port forwarding.
+  - For a second screen: prefer an SSH tunnel or a direct cable, so the display stays on 127.0.0.1.
+    - If you must use the LAN, run `arena start --host 0.0.0.0` and open `http://<laptop-ip>:8000`. Allow port 8000 in the Windows firewall **for the second screen's IP only**.
+    - The server caps connections (64) and drops idle sockets after 10 s, but it shares the referee process, so don't expose it to the whole venue network.
 - **Swiss:** 4 rounds, and every pairing plays both colours from the same opening. Each round is a barrier: the next round is paired only when the previous one is complete.
 - **Knockout:** the top 8 by Swiss standings.
   - QF and SF are 2 games, the Final is 4.

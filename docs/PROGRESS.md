@@ -22,8 +22,11 @@ Last updated: 2026-12-01. A fresh session should read **this file**, then `docs/
 | M5 rest: T11 organiser checker | ✅ done |
 | M7 display (frontend + SSE server T12) | ✅ done |
 | M8 integration + demo (T14) | ✅ done (sandboxed 4-board demo verified in WSL; `docs/img/demo-*.png`) |
-| **M9 dry run** | **CURRENT: next** |
-| M10–M13 | not started |
+| M9 dry run | ✅ PASSED sandboxed, 13.5 min (`docs/reports/M9-dryrun.md`) |
+| M10 timing study | ✅ N=4 recommended; p99 overcharge 9.3 ms (`docs/TIMING.md`) |
+| M11 Linux/EC2 setup | ✅ `scripts/setup_ubuntu.sh`, `scripts/ec2-user-data.sh` (run on the existing WSL distro; a clean-distro and EC2 rehearsal are the owner's steps) |
+| M12 anti-cheat | ✅ `arena/anticheat.py` (unit-verified; no Stockfish on this machine, engine part tested with a fake engine) |
+| **M13 docs + final review** | **CURRENT** (RUNBOOK, TIMING, README written; final review pending) |
 
 ## Merged to `main` (all tests passing)
 | Task | What | Merge commit |
@@ -51,12 +54,10 @@ Last updated: 2026-12-01. A fresh session should read **this file**, then `docs/
 | T14 | `demo` (8 baselines, `results-demo/`), `dryrun` (`arena/dryrun.py`), `export-kit` (`arena/kit.py`, vendored chess wheel; verified offline in a fresh py3.12 venv) | see git log |
 | T10d | admin CLI (`arena/cli.py`, `python -m arena`), `arena/config.py`; M6 kill-and-resume test | `a244389`, `8bb2643` |
 
-**Test status on `main` (after T12, 2026-12-01):**
-- Windows `python -m pytest -m "not docker" -q`: **824 passed, 67 skipped, 0 failed**.
-- WSL `-m "not docker"`: **876 passed, 2 skipped** (Playwright isn't installed in WSL).
-- WSL `tests/integration/test_checker_docker.py`: 3 passed (greedy PASS, memory_hog FAIL crash/OOM, infinite_loop FAIL time_forfeit).
-- WSL `-m "not docker"`: **831 passed, 1 skipped**.
-- WSL `-m docker`: **43 passed** (includes a 4-team scheduler run on real containers and the pause-during-boot replay test).
+**Test status on `main` (2026-12-01, after M12):**
+- `scripts/setup_ubuntu.sh --test` in WSL: `-m "not docker"` **886 passed, 2 skipped**; `-m docker` **46 passed, 2 skipped**; leftover arena containers 0.
+- Windows `-m "not docker"`: 824 passed at M7, plus the M8–M12 unit tests (export-kit, demo, anticheat, timing-report) run green individually.
+- Full sandboxed dry run: PASSED (`docs/reports/M9-dryrun.md`).
 - Run the suites **one at a time**: running them back to back in one command once ran the laptop out of memory (Docker Desktop's VM holds ~8 GB).
 - `docker ps -a --filter label=arena.managed=1` is empty after every run.
 
@@ -112,7 +113,7 @@ Open: docker calls in the main loop are still synchronous (M4, partly addressed)
 - `arena/bench_timing.py` is the seed for T15 (M10).
 
 ## Next milestones (in order)
-1. **M9 (CURRENT)** dry run: in WSL from an ext4 results dir, `python -m arena --results ~/dryrun dryrun` (15 dummy bots, checker pass + kill/resume + assertions; a small unsandboxed trial passed); **M10** timing study T15 (extend `arena/bench_timing.py`: `bench-timing --levels 4,3,2`, `timing-report`); **M11** Linux/EC2 setup T21; **M12** anti-cheat T17; **M13** RUNBOOK + TIMING docs, final review, live 4-board demo.
+1. **M13 (CURRENT):** final review (Opus security-reviewer over the checker/import path and display server, per the M5 plan), then tag `v1.0-event`. The live 4-board demo with the owner is their step: `python -m arena demo --parallel 4` in WSL (see `docs/RUNBOOK.md`).
 
 ## Open decisions
 - None blocking. Approved deviations are already recorded: the memory-aware parallel clamp; supervisor as PID 1 with `--pids-limit=2` and no `--init`; `--ipc=none`; container boot excluded from the startup budget.

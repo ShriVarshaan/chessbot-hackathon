@@ -15,6 +15,9 @@ no network admin surface.
     export [--out DIR]                   standings / bracket / games as CSV + JSON
     import ZIP|DIR --team ID [--name N]  copy a submission in and register the team
     check [TEAM ...] [--parallel N]      static rules + 2 sandboxed smoke games -> reports
+    demo [--parallel N]                  8 baseline bots, sandboxed, on the live display
+    dryrun [--parallel N]                15 dummy bots end to end, with assertions (M9)
+    export-kit [--out ZIP]               dist/starter_kit.zip for participants
 """
 from __future__ import annotations
 
@@ -204,7 +207,7 @@ def cmd_start(args, cfg) -> int:
 
 
 def _start_locked(args, cfg, d: Path) -> int:
-    old_run = _fresh(d) if args.fresh else None
+    old_run = _fresh(d) if args.fresh else getattr(args, "old_run", None)
     store = _open(args, cfg)
     t = Tournament(store, cfg)
     teams = store.teams()
@@ -396,6 +399,67 @@ def cmd_check(args, cfg) -> int:
     return 1 if bad else 0
 
 
+ROOT = Path(__file__).resolve().parents[1]
+DEMO_TEAMS = [   # (team id, display name, bot folder relative to the repo)
+    ("minimax", "Minimax Mike", "starter_kit/bots/minimax_bot"),
+    ("greedy", "Greedy Gambit", "starter_kit/bots/greedy_bot"),
+    ("random", "Random Rook", "starter_kit/bots/random_bot"),
+    ("alpha-beta", "Alpha Beta Soup", "tests/dummy_bots/minimax_a"),
+    ("deep-thought", "Deep Thought Jr", "tests/dummy_bots/minimax_b"),
+    ("capture-club", "Capture Club", "tests/dummy_bots/greedy_a"),
+    ("pawn-grabbers", "Pawn Grabbers", "tests/dummy_bots/greedy_b"),
+    ("chaos-knights", "Chaos Knights", "tests/dummy_bots/random_a"),
+]
+
+
+def cmd_demo(args, cfg) -> int:
+    """8 baseline bots in a separate results dir, sandboxed, with the live display."""
+    from arena.checker import _seal_root, import_submission, make_snapshot
+    d = Path(args.results or "results-demo")
+    args.results = str(d)
+    d.mkdir(parents=True, exist_ok=True)
+    cfg["run"]["submissions_dir"] = str(d / "submissions")
+    cfg["tournament"]["name"] = f"{cfg['tournament']['name']} (demo)"
+    try:
+        lock = RunnerLock(d).acquire()
+    except RunnerLocked as exc:
+        raise SystemExit(f"error: {exc}") from None
+    try:
+        if (d / "tournament.db").exists():
+            args.old_run = _fresh(d)
+        store = Store(d)
+        for tid, name, rel in DEMO_TEAMS:
+            sub = import_submission(ROOT / rel, tid, name, store, cfg)
+            snap, _ = make_snapshot(sub, store.dir / "snapshots", tid)
+            _seal_root(snap)
+            store.set_snapshot(tid, str(snap.resolve()))
+        store.close()
+        print(f"demo: {len(DEMO_TEAMS)} baseline bots in {d}. To change the load live: "
+              f"python -m arena --results {d} set-parallel N", flush=True)
+        args.fresh = False
+        return _start_locked(args, cfg, d)
+    finally:
+        lock.release()
+
+
+def cmd_export_kit(args, cfg) -> int:
+    from arena.kit import export_kit
+    out = Path(args.out)
+    try:
+        export_kit(out, wheel=Path(args.wheel) if args.wheel else None,
+                   vendor=not args.no_vendor)
+    except RuntimeError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    print(f"wrote {out} ({out.stat().st_size // 1024} KB)")
+    return 0
+
+
+def cmd_dryrun(args, cfg) -> int:
+    from arena.dryrun import run_dryrun
+    return run_dryrun(args, cfg)
+
+
 # ----------------------------------------------------------------------------- parser
 
 def _parallel(text: str) -> int:
@@ -464,6 +528,30 @@ def build_parser() -> argparse.ArgumentParser:
                    help="dry runs only: play the smoke games even with rule findings")
     p.add_argument("--unsafe-no-sandbox", action="store_true", help=argparse.SUPPRESS)
     p.set_defaults(func=cmd_check)
+
+    def runner_opts(q):
+        q.add_argument("--parallel", type=_parallel, help="games at once, 1..8")
+        q.add_argument("--unsafe-no-sandbox", action="store_true", help=argparse.SUPPRESS)
+        q.add_argument("--host", help="display bind address")
+        q.add_argument("--port", type=int, help="display port")
+        q.add_argument("--no-display", action="store_true", help="don't serve the display")
+
+    p = sub.add_parser("demo", help="8 baseline bots on the live display (results-demo/)")
+    runner_opts(p)
+    p.set_defaults(func=cmd_demo)
+
+    p = sub.add_parser("dryrun", help="15 dummy bots end to end with assertions (results-dryrun/)")
+    runner_opts(p)
+    p.add_argument("--kill-after", type=int, default=None,
+                   help="kill the runner once this many games are done, then resume "
+                        "(default: half of Swiss round 2)")
+    p.set_defaults(func=cmd_dryrun)
+
+    p = sub.add_parser("export-kit", help="build dist/starter_kit.zip for participants")
+    p.add_argument("--out", default="dist/starter_kit.zip")
+    p.add_argument("--wheel", help="python-chess wheel to vendor (default: pip wheel)")
+    p.add_argument("--no-vendor", action="store_true", help="leave out the offline wheel")
+    p.set_defaults(func=cmd_export_kit)
     return ap
 
 

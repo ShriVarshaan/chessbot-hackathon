@@ -42,3 +42,6 @@ stockfish*/
 Thumbs.db
 .idea/
 .vscode/
+
+# Demo and dry-run output
+results-*/

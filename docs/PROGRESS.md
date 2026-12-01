@@ -21,8 +21,9 @@ Last updated: 2026-12-01. A fresh session should read **this file**, then `docs/
 | Security review (Opus) of M2 + M6 | ✅ done: With fixes → all fixed (`5696873`); record `docs/reports/security-M2-M6.md` |
 | M5 rest: T11 organiser checker | ✅ done |
 | M7 display (frontend + SSE server T12) | ✅ done |
-| **M8 integration + demo (T14)** | **CURRENT: next** |
-| M9–M13 | not started |
+| M8 integration + demo (T14) | ✅ done (sandboxed 4-board demo verified in WSL; `docs/img/demo-*.png`) |
+| **M9 dry run** | **CURRENT: next** |
+| M10–M13 | not started |
 
 ## Merged to `main` (all tests passing)
 | Task | What | Merge commit |
@@ -47,6 +48,7 @@ Last updated: 2026-12-01. A fresh session should read **this file**, then `docs/
 | T10b | scheduler (`arena/scheduler.py`) + game worker (`arena/worker.py`); `Store.unclaim`; game-scoped `sweep(game_id=)` | `6a267bb` |
 | T11 | organiser checker (`arena/checker.py`): zip-safe import, snapshots (0444/0555, no symlinks followed), 2 sandboxed smoke games, paste-ready reports; CLI `import`/`check` | see git log |
 | T12 | SSE display server (`arena/server.py`, mirror state, bounded per-client queues, snapshot on resume/layout); `start` serves it (`--host/--port/--no-display`); scheduler `game_start.fen` = start position (PROTOCOL §5 clarified); 2 flaky Playwright tests hardened (5/5 under 4 CPU burners) | see git log |
+| T14 | `demo` (8 baselines, `results-demo/`), `dryrun` (`arena/dryrun.py`), `export-kit` (`arena/kit.py`, vendored chess wheel; verified offline in a fresh py3.12 venv) | see git log |
 | T10d | admin CLI (`arena/cli.py`, `python -m arena`), `arena/config.py`; M6 kill-and-resume test | `a244389`, `8bb2643` |
 
 **Test status on `main` (after T12, 2026-12-01):**
@@ -110,8 +112,7 @@ Open: docker calls in the main loop are still synchronous (M4, partly addressed)
 - `arena/bench_timing.py` is the seed for T15 (M10).
 
 ## Next milestones (in order)
-1. **M8 (CURRENT):** T14 integration: `python -m arena demo --parallel 4`, `dryrun`, `export-kit` (no brief yet; see PLAN §3/§7).
-2. **M9** dry run with the 15 dummy bots (manifest in `tests/dummy_bots/manifest.json`); **M10** timing study T15 (extend `arena/bench_timing.py`: `bench-timing --levels 4,3,2`, `timing-report`); **M11** Linux/EC2 setup T21; **M12** anti-cheat T17; **M13** RUNBOOK + TIMING docs, final review, live 4-board demo.
+1. **M9 (CURRENT)** dry run: in WSL from an ext4 results dir, `python -m arena --results ~/dryrun dryrun` (15 dummy bots, checker pass + kill/resume + assertions; a small unsandboxed trial passed); **M10** timing study T15 (extend `arena/bench_timing.py`: `bench-timing --levels 4,3,2`, `timing-report`); **M11** Linux/EC2 setup T21; **M12** anti-cheat T17; **M13** RUNBOOK + TIMING docs, final review, live 4-board demo.
 
 ## Open decisions
 - None blocking. Approved deviations are already recorded: the memory-aware parallel clamp; supervisor as PID 1 with `--pids-limit=2` and no `--init`; `--ipc=none`; container boot excluded from the startup budget.

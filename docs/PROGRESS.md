@@ -16,8 +16,8 @@ Last updated: 2026-12-01. A fresh session should read **this file**, then `docs/
 | M3 rules engine (Swiss, standings, knockout) | ✅ done |
 | M4 starter kit | ✅ done except `export-kit` (comes with M8) |
 | M5 checker/security layers | static rules ✅, module-tamper rule ✅, audit hook hardened ✅; **T11 organiser checker command not started** |
-| **M2 Docker sandbox** | **CURRENT: T07a partially done on branch `task/T07a-sandbox`; T07b not started** |
-| M6 runner (store ✅, state machine ✅, scheduler T10b ⏳, CLI T10d ⏳) | partly done |
+| M2 Docker sandbox | ✅ done (T07a merged `d2104eb`, T07b GO at N=4); the Opus security review is deferred to after M6, per PLAN |
+| **M6 runner** (store ✅, state machine ✅, scheduler T10b ⏳, CLI T10d ⏳) | **CURRENT: next is T10b** |
 | M7 display (frontend ✅, SSE server T12 ⏳) | partly done |
 | M8–M13 | not started |
 
@@ -38,57 +38,26 @@ Last updated: 2026-12-01. A fresh session should read **this file**, then `docs/
 | T10a | SQLite store (`arena/store.py`) | `75cee9c` |
 | T10c | tournament state machine (`arena/tournament.py`) | `9d57643` |
 | T13 | 15 dry-run dummy bots + manifest (`tests/dummy_bots/`) | `9fcb252` |
+| T07a | Docker sandbox: Dockerfile, `build.py`/`ensure_image`, `DockerTransport`, `sweep`, `CpuSlots`/`clamp_parallel`, containment tests; security fix round complete | `d2104eb` |
+| T07b | SIGCONT wake constant (`GameConfig.wake_allowance` 0.5 ms, PROTOCOL 1.3); `arena/bench_timing.py` + timer bot; record `docs/spikes/T07b-timing.md` | `807a506` + docs |
 | T18a | participant README (`starter_kit/README.md`) | `180d238` |
 
-**Test status on `main` (`e38702f`):** Windows `python -m pytest -m "not docker" -q` gives **688 passed, 53 skipped, 0 failed**. The skips are POSIX-only tests that run in WSL; the last WSL runs were green apart from the worktree-only scaffold issue below. No failing tests on `main`.
+**Test status on `main` (M2 close, 2026-12-01):**
+- Windows `python -m pytest -m "not docker" -q`: **733 passed, 63 skipped, 0 failed** (the skips are POSIX-only tests that run in WSL).
+- WSL `-m "not docker"`: **782 passed, 1 skipped** (Playwright isn't installed in the WSL venv).
+- WSL `-m docker`: **41 passed**, run green 3× in a row at the T07a merge and again after the wake-constant change.
+- `docker ps -a --filter label=arena.managed=1` is empty after every run.
 
-## CURRENT milestone: M2 (Docker sandbox)
-### T07a: branch `task/T07a-sandbox`, head `d7fc910` (NOT merged; no worktree; `git switch task/T07a-sandbox` to continue)
-Spec: `docs/briefs/T07a.md` (including the binding hand-off notes at the end). Full history and the security review: `docs/reports/T07a.md`.
+**Unmerged branches:** none (`task/T07a-sandbox` was merged and deleted).
 
-**Done and committed on the branch:**
-- `arena/sandbox/Dockerfile`, `build.py` (`python -m arena.sandbox.build` → `arena-bot:<hash>` + `arena-bot:1`)
-- `docker_transport.py` (`DockerTransport`, `sweep`, `container_name`)
-- `cpus.py` (`CpuSlots`, `clamp_parallel`, `available_cpus`)
-- containment tests `tests/integration/test_sandbox.py` with `tests/integration/sandbox_bots/`
-- `tests/unit/test_cpus.py`
-- the merge of `main` (T01b) into the branch
-- **security review (Opus): no Critical findings; the container held against every attack tried**
-
-**Fix round from that review: partially done (commit `d7fc910`):**
-- ✅ snapshot walk uses `os.lstat` (symlinks can't cause an abort or exception)
-- ✅ ping-before-`hello` infra check (`infra_start_timeout`), so container boot no longer counts against the bot's 10 s import budget
-- ✅ memory-aware `clamp_parallel` (+ `available_memory()`; reserve 1.5 GiB; ≈6 games on this laptop). This is an approved deviation from PLAN's CPU-only formula.
-- ✅ image label `arena.harness=<content_hash>` + `ensure_image()` (rebuilds when the harness changes)
-- ✅ `--ipc=none` (removes the writable 64 MB `/dev/shm`)
-- ✅ a raw-runner canary probe (proves containment tests bypass the audit hook); fixture bot `exit3_import`
-- ✅ scoped `sweep()` in the tests, plus a fake-docker argv test
-- ❌ **left to do:**
-  1. `chmod a-s` the setuid/setgid binaries in `arena/sandbox/Dockerfile` (a test already expects it)
-  2. resolve the `/dev/mqueue` test expectation: Docker keeps `/dev/mqueue` mounted even with `--ipc=none` (the reviewer confirmed it; a POSIX queue via `open()` gives EINVAL). **Fix the test** to allow `/dev/mqueue`, and still assert `/dev/shm` is absent.
-  3. `kill()` and `rm -f` act on the nonce-verified **container ID**, not the name (`--cidfile` or resolve-then-verify)
-  4. `sweep()` returns only removals it confirmed, or raises InfraError if the confirming `docker ps` fails
-  5. Dockerfile pip line: drop `--no-cache-dir` or the BuildKit pip cache mount (they conflict)
-  6. rebuild the image (`python -m arena.sandbox.build` in WSL), run the docker suite **3×** green, the Windows fast suite green, `docker ps -a --filter label=arena.managed=1` empty
-  7. merge `task/T07a-sandbox` into `main`
-
-**Failing tests on the branch (WSL docker suite: 39 passed, 2 failed):**
-- `tests/integration/test_sandbox.py::test_image_harness_is_root_owned_read_only_and_has_no_compilers`: `p["id.setuid"]` isn't empty (needs item 1)
-- `tests/integration/test_sandbox.py::test_only_bot_is_mounted_from_the_host`: asserts `/dev/mqueue` is absent (needs item 2)
-
-Non-docker tests on the branch: 42 passed, 10 skipped.
-
-### T07b: not started (mini timing check at N=4, a go/no-go on topology)
-No brief file yet. Scope (PLAN §3 M2):
-- run 4 parallel games through `DockerTransport` and report the referee-vs-bot overhead distribution
-- **run on AC power with Windows "Best performance"**, re-measuring the CPU-speed spread (T00c ran on battery)
-- **add the SIGCONT wake constant to the allowance:** T07a measured go-minus-ping at 0.46 ms with 1 game and 0.55 ms with 4, both ≥0.3 ms. Add a fixed constant (~0.5 ms) to the allowance in `harness/game.py`.
-- record that pace must stay ≥0.25 s: kernel work a SIGSTOP can't interrupt can otherwise inflate the opponent's time (T07a review, minor 5)
-
-**M2 is complete when:** T07a is merged, T07b's numbers are recorded in `docs/spikes/` or `docs/TIMING.md`, and the docker suite is green in WSL. Then push.
+## Last completed milestone: M2 (Docker sandbox)
+- **T07a** was merged as `d2104eb`. The last fix-round items were: setuid/setgid bits stripped in the image (`chmod a-s`); a plain `pip install --no-cache-dir` (the BuildKit cache mount is gone); and a test allowing `/dev/mqueue`, which Docker keeps even with `--ipc=none`, while still asserting `/dev/shm` is absent. Kill/rm by the nonce-verified container ID and the confirmed-only `sweep()` were already in `d7fc910`. Full history: `docs/reports/T07a.md`.
+- **T07b: GO at N=4** (`docs/spikes/T07b-timing.md`). On AC with Best performance at N=4, the overcharge beyond the bot's own work is median 1.6 ms, p99 ≤6.5 ms, max 12 ms. Overhead is median ~4 ms. Slot spread is 1.14–1.17× (CV 5–6 %), and N=4 runs no slower than N=1. On battery, compute takes ~1.9× longer, so the RUNBOOK must require AC with "Best performance". Pace must stay ≥0.25 s.
+- `GameConfig.wake_allowance = 0.0005` makes allowance = `min(cap, median ping + wake)`. This is PROTOCOL v1.3, with `[time] wake_allowance` in `arena.toml`. A harness change means rebuilding the image (`python -m arena.sandbox.build` in WSL); `ensure_image()` refuses or rebuilds a stale one.
+- `arena/bench_timing.py` (`python -m arena.bench_timing --levels 1,4`, WSL only) is the seed for T15 (M10). It writes JSON to `results/bench/`.
 
 ## Next milestones (in order)
-1. **M6 runner:** T10b scheduler (`docs/briefs/T10b.md`; uses `DockerTransport`/`CpuSlots`/`sweep`/`ensure_image` from T07a; **must check `transport.removed` before `CpuSlots.release`**; only the main process writes to the store), then T10d admin CLI (no brief yet: argparse wiring for `start`/`status`/`pause [--now]`/`resume`/`set-parallel`/`rerun [--force]`/`dq [--void]`/`import`/`check`/`export`, through the store's commands table).
+1. **M6 runner (CURRENT):** T10b scheduler (`docs/briefs/T10b.md`; uses `DockerTransport`/`CpuSlots`/`sweep`/`ensure_image` from T07a; **must check `transport.removed` before `CpuSlots.release`**; only the main process writes to the store), then T10d admin CLI (no brief yet: argparse wiring for `start`/`status`/`pause [--now]`/`resume`/`set-parallel`/`rerun [--force]`/`dq [--void]`/`import`/`check`/`export`, through the store's commands table).
 2. **M5 rest:** T11 organiser checker `arena import`/`arena check` (`docs/briefs/T11.md`).
 3. **M7:** T12 SSE server (`docs/briefs/T12.md`). It also hardens the two flaky Playwright tests.
 4. **M8:** T14 integration: `python -m arena demo --parallel 4`, `dryrun`, `export-kit` (no brief yet; see PLAN §3/§7).
@@ -104,6 +73,7 @@ No brief file yet. Scope (PLAN §3 M2):
 - **The WSL `test_scaffold` gitignore test fails inside git worktrees** (Linux git can't read a Windows-path `.git` pointer). It passes in a normal checkout. Worktrees are no longer used.
 - The python-chess 1.11.2 import emits a DeprecationWarning under Python 3.14. This is upstream and harmless; the sandbox uses 3.12.
 - Old `arena-bot:<hash>` image tags accumulate after each harness change. They're harmless; never prune, remove by tag if needed.
+- Windows' power-mode overlay (Best performance) isn't readable from the registry on this build; check it by eye before timing runs.
 - The participant README says "10 fixed openings", while `play.py --opening` also accepts 0 (the start position).
 
 ## Environment facts

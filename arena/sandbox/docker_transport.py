@@ -5,13 +5,18 @@ bind mount at /bot. On Linux the mount keeps host permissions, so the CALLER mus
 snapshot dir world-readable before use (`chmod -R a+rX <snapshot>`); the parent directories
 don't matter. Docker Desktop on Windows ignores host modes.
 
-Fault attribution (T01 hand-off): InfraError (game aborted and replayed) is raised only when our
-container never started: the docker CLI can't be run, the snapshot dir is missing, or the
-container is absent / never left the "created" state when the first read comes back empty
-(eof or timeout before the container wrote a single byte). Once the container has started,
-every failure (exit, crash, OOM, SIGTERM to PID 1, timeouts) is the bot's, because a bot only
-exists inside a started container. Each container carries a random `arena.nonce` label so a
-stale container that happens to share the name is never mistaken for ours.
+Fault attribution (T01 hand-off, T07a review ruling 2): start() ends by sending the supervisor
+`{"t":"ping","id":0}` and waiting up to `infra_start_timeout` (default 60 s) for the pong. The
+bot child is only spawned at `hello`, which the referee sends after start() returns, so:
+  - no pong (docker can't run, image missing, daemon error, name conflict, PID 1 refusing to
+    start because hardening failed, a very slow boot) -> InfraError: aborted and replayed;
+  - pong received -> the container is up, and everything after it (exit, crash, OOM, SIGTERM
+    to PID 1, timeouts) is the bot's. The bot's startup budget covers only its own import.
+Nothing a bot controls produces InfraError (play_game's own ping ids start at 1).
+
+Identity: every container carries a random `arena.nonce` label. After the pong, start()
+resolves the container ID by that label; kill() and `rm -f` act on that ID, never on the name,
+so a renamed container, or a stale one holding our name, is never confused with ours.
 
 Cleanup: close() always ends with `docker rm -f` of our container and confirms it is gone
 (`transport.removed`). If it can't confirm, it raises InfraError and the caller must not reuse
@@ -22,20 +27,21 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 import subprocess
 import sys
 import time
 import uuid
 
-from harness.transport import ExitInfo, InfraError, Received, SubprocessTransport
+from harness.transport import ExitInfo, InfraError, SubprocessTransport
 
 BOT_UID = "10001:10001"
-DOCKER_TIMEOUT = 30.0      # seconds for one docker CLI call (inspect, rm, ps)
+DOCKER_TIMEOUT = 30.0          # seconds for one docker CLI call (inspect, rm, ps)
 REMOVE_TRIES = 3
-SUPERVISOR_HARDENING_EXIT = 3   # supervisor.py --require-nondumpable failure
+INFRA_START_TIMEOUT = 60.0     # seconds for docker to bring the container up (pong to id 0)
+STARTUP_PING = {"t": "ping", "id": 0}
 _NAME_BAD = re.compile(r"[^A-Za-z0-9_.-]+")
 _COLORS = {"white": "w", "w": "w", "black": "b", "b": "b"}
-_NEVER_STARTED = "0001-01-01T00:00:00Z"
 
 
 def _clean(text: str, limit: int) -> str:
@@ -59,16 +65,27 @@ def _label_value(what: str, value: str) -> str:
 def _not_world_readable(root: str) -> str | None:
     """First path under `root` that uid 10001 couldn't read (POSIX modes), else None.
 
-    Docker Desktop on Windows doesn't map host modes, so nothing is checked there.
+    Uses lstat and skips symlinks: inside the container they resolve in the container's own
+    filesystem (dangling, a host path, a loop: all harmless there), so their host targets are
+    none of our business and must never turn into an abort. Docker Desktop on Windows doesn't
+    map host modes, so nothing is checked there. Raises OSError for the caller to report.
     """
     if sys.platform == "win32":
         return None
-    for dirpath, dirnames, filenames in os.walk(root):
-        if os.stat(dirpath).st_mode & 0o005 != 0o005:
-            return dirpath
-        for name in filenames:
+
+    def fail(exc: OSError) -> None:
+        raise exc
+
+    if stat.S_IMODE(os.lstat(root).st_mode) & 0o005 != 0o005:
+        return root
+    for dirpath, dirnames, filenames in os.walk(root, onerror=fail):   # never follows links
+        for name in dirnames + filenames:
             path = os.path.join(dirpath, name)
-            if os.stat(path).st_mode & 0o004 == 0:
+            st = os.lstat(path)
+            if stat.S_ISLNK(st.st_mode):
+                continue
+            need = 0o005 if stat.S_ISDIR(st.st_mode) else 0o004
+            if st.st_mode & need != need:
                 return path
     return None
 
@@ -95,7 +112,9 @@ def sweep(run_id: str | None = None, docker_cmd: str = "docker") -> list[str]:
 
     The only bulk cleanup path. Never prunes and never touches unlabelled containers: the
     selection is the label filter, and removal goes by the container IDs it returned. Returns
-    the names removed. Raises InfraError if Docker can't be queried.
+    the names whose removal a second `ps` confirmed; raises InfraError if Docker can't be
+    queried or the confirmation fails. Without run_id it removes EVERY arena container on the
+    machine (a live tournament's too): use it only at startup/resume.
     """
     args = ["ps", "-a", "--filter", "label=arena.managed=1"]
     if run_id is not None:
@@ -108,22 +127,25 @@ def sweep(run_id: str | None = None, docker_cmd: str = "docker") -> list[str]:
         return []
     _docker(docker_cmd, "rm", "-f", *found)
     left = _docker(docker_cmd, *args, "--format", "{{.ID}}")
-    remaining = set(left.stdout.split()) if left is not None and left.returncode == 0 else set()
+    if left is None or left.returncode != 0:
+        raise InfraError(f"sweep could not confirm removal of {sorted(found.values())}")
+    remaining = set(left.stdout.split())
     return sorted(name for cid, name in found.items() if cid not in remaining)
 
 
 class DockerTransport(SubprocessTransport):
     """`docker run -i` of the bot image; the protocol is the container's stdin/stdout.
 
-    Reuses SubprocessTransport's reader thread, stderr drain and pre-write `t_send` stamp
-    (R1, R5); overrides start (snapshot check), recv (start-failure attribution), kill
-    (`docker kill` by name) and close (inspect, `rm -f`, confirm).
+    Reuses SubprocessTransport's reader thread, stderr drain, recv and pre-write `t_send` stamp
+    (R1, R5); overrides start (snapshot check, startup ping, container ID), kill (`docker kill`
+    of the verified ID) and close (inspect, `rm -f` of the ID, confirm).
     """
 
     SUPERVISOR_ARGS: tuple[str, ...] = ("--require-nondumpable",)
 
     def __init__(self, snapshot_dir: str, cpu: int, run_id: str, game_id: str, color: str,
-                 image: str, docker_cmd: str = "docker"):
+                 image: str, docker_cmd: str = "docker",
+                 infra_start_timeout: float = INFRA_START_TIMEOUT):
         if not isinstance(cpu, int) or isinstance(cpu, bool) or cpu < 0:
             raise ValueError(f"cpu must be a non-negative int, got {cpu!r}")
         snapshot = os.path.abspath(snapshot_dir)
@@ -138,10 +160,10 @@ class DockerTransport(SubprocessTransport):
         self.color = _COLORS[color]
         self.image = image
         self.docker_cmd = docker_cmd
+        self.infra_start_timeout = infra_start_timeout
         self.nonce = uuid.uuid4().hex
-        self.removed = False          # True once close()/sweep confirmed our container is gone
-        self._started = False         # our container is known to have started
-        self._spoke = False           # the supervisor has produced stdout
+        self.container_id: str | None = None   # set once start() verified our container
+        self.removed = False                    # True once close() confirmed it is gone
         self._killer: subprocess.Popen | None = None
         super().__init__(self.docker_run_args())
 
@@ -154,7 +176,7 @@ class DockerTransport(SubprocessTransport):
             "--label", f"arena.game={self.game_id}",
             "--label", f"arena.color={self.color}",
             "--label", f"arena.nonce={self.nonce}",
-            "--network=none",
+            "--network=none", "--ipc=none",
             "--memory=512m", "--memory-swap=512m",
             "--cpus=1", f"--cpuset-cpus={self.cpu}",
             "--pids-limit=2",
@@ -170,46 +192,46 @@ class DockerTransport(SubprocessTransport):
 
     # -- Transport -------------------------------------------------------------------------
     def start(self) -> None:
-        if not os.path.isdir(self.snapshot_dir):
-            # Never let `-v` create an empty root-owned dir: that would be a bot "startup failure".
-            raise InfraError(f"snapshot dir missing: {self.snapshot_dir}")
-        unreadable = _not_world_readable(self.snapshot_dir)
+        """Launch the container; return once its supervisor answered the startup ping.
+
+        Raises InfraError for anything that prevents that: none of it is the bot's doing.
+        """
+        try:
+            if not os.path.isdir(self.snapshot_dir):
+                # `-v` would create an empty root-owned dir: a fake bot "startup failure".
+                raise InfraError(f"snapshot dir missing: {self.snapshot_dir}")
+            unreadable = _not_world_readable(self.snapshot_dir)
+        except OSError as exc:
+            raise InfraError(f"cannot check snapshot {self.snapshot_dir}: {exc}") from exc
         if unreadable:
             raise InfraError(f"snapshot not world-readable (chmod -R a+rX): {unreadable}")
         super().start()   # own session/process group; InfraError if the CLI can't be spawned
-
-    def recv(self, timeout: float) -> Received:
-        r = super().recv(timeout)
-        if self._spoke:
-            return r
-        if r.error not in ("eof", "timeout"):
-            self._spoke = self._started = True   # any stdout byte comes from the supervisor
-            return r
-        if self._container_started():
-            if r.error == "eof" and self._exit_code_after_eof() == SUPERVISOR_HARDENING_EXIT:
-                # The supervisor refused to run (--require-nondumpable) before any bot code
-                # existed; the bot can't make PID 1 exit 3 (SIGTERM gives 0).
-                raise InfraError(f"container {self.name}: supervisor hardening failed (exit 3): "
-                                 f"{self.stderr_text().strip()[-300:]}")
-            return r
-        if r.error == "eof":
-            self._wait_client(1.0)    # let the stderr drain collect docker's message
-        why = self.stderr_text().strip()[-500:] or "no output from docker"
-        raise InfraError(f"container {self.name} did not start: {why}")
+        self.send(STARTUP_PING)
+        r = self.recv(self.infra_start_timeout)
+        if r.msg != {"t": "pong", "id": 0}:
+            if r.error == "eof":
+                self._wait_client(1.0)   # let the stderr drain collect docker's message
+            code = self.proc.returncode if self.proc is not None else None
+            why = self.stderr_text().strip()[-500:] or "no output from docker"
+            raise InfraError(f"container {self.name} did not answer the startup ping "
+                             f"({r.error or 'unexpected reply'}; docker exit code {code}): {why}")
+        self.container_id = self._ours_id()
+        if self.container_id is None:
+            raise InfraError(f"container {self.name} answered but can't be found by its nonce")
 
     def kill(self) -> None:
-        """`docker kill` the container by name; fire-and-forget, never waits."""
-        if self.proc is None or self._killer is not None:
+        """`docker kill` our container by its verified ID; fire-and-forget, never waits."""
+        if self.container_id is None or self._killer is not None:
             return
         try:
             self._killer = subprocess.Popen(
-                [self.docker_cmd, "kill", self.name], stdin=subprocess.DEVNULL,
+                [self.docker_cmd, "kill", self.container_id], stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **_session_kwargs())
         except (OSError, ValueError, subprocess.SubprocessError):
             pass
 
     def close(self) -> ExitInfo:
-        """Close stdin, wait <=2 s, inspect exit code/OOM, `rm -f`, confirm gone."""
+        """Close stdin, wait <=2 s, inspect exit code/OOM, `rm -f` the ID, confirm gone."""
         if self._exit is not None and self.removed:
             return self._exit
         if self.proc is None:                  # docker was never started: nothing can exist
@@ -225,7 +247,7 @@ class DockerTransport(SubprocessTransport):
                 client = self._exit
             state = self._inspect_exit()
         finally:
-            self._remove(known_ours=state is not None)   # always, even if the above failed
+            self._remove()                     # always, even if the steps above failed
             if self._killer is not None:
                 try:
                     self._killer.wait(timeout=DOCKER_TIMEOUT)
@@ -241,57 +263,47 @@ class DockerTransport(SubprocessTransport):
         return self._exit
 
     # -- helpers ---------------------------------------------------------------------------
-    def _inspect(self, fmt: str) -> list[str] | None:
-        """Fields of our container (nonce-checked), or None if absent / not ours / no docker."""
-        out = _docker(self.docker_cmd, "inspect", "--type", "container", "--format",
-                      '{{index .Config.Labels "arena.nonce"}}|' + fmt, self.name)
-        if out is None or out.returncode != 0:
-            return None
-        fields = out.stdout.strip().split("|")
-        if fields[0] != self.nonce:
-            return None
-        return fields[1:]
-
-    def _container_started(self) -> bool:
-        fields = self._inspect("{{.State.StartedAt}}")
-        if fields is not None and fields[0] and fields[0] != _NEVER_STARTED:
-            self._started = True
-        return self._started
-
-    def _inspect_exit(self) -> tuple[int | None, bool] | None:
-        fields = self._inspect("{{.State.Running}}|{{.State.ExitCode}}|{{.State.OOMKilled}}")
-        if fields is None or len(fields) != 3:
-            return None
-        running, code, oom = fields
-        exit_code = None if running == "true" else int(code)
-        return exit_code, oom == "true"
-
-    def _ours_exists(self) -> bool | None:
-        out = _docker(self.docker_cmd, "ps", "-a", "-q", "--filter", f"name=^/{self.name}$",
+    def _ours_exists(self) -> str | bool | None:
+        """Our container's full ID if it exists, False if not, None if docker didn't answer."""
+        out = _docker(self.docker_cmd, "ps", "-a", "-q", "--no-trunc",
                       "--filter", f"label=arena.nonce={self.nonce}")
         if out is None or out.returncode != 0:
             return None
-        return out.stdout.strip() != ""
+        ids = out.stdout.split()
+        return ids[0] if ids else False
 
-    def _remove(self, known_ours: bool) -> None:
-        """`rm -f` our container (never a same-named stranger) until `ps` confirms it is gone."""
-        exists: bool | None = True if known_ours else self._ours_exists()
+    def _ours_id(self) -> str | None:
+        found = self._ours_exists()
+        return found if isinstance(found, str) else None
+
+    def _inspect_exit(self) -> tuple[int | None, bool] | None:
+        target = self.container_id or self._ours_id()
+        if target is None:
+            return None
+        out = _docker(self.docker_cmd, "inspect", "--type", "container", "--format",
+                      '{{index .Config.Labels "arena.nonce"}}|{{.State.Running}}|'
+                      '{{.State.ExitCode}}|{{.State.OOMKilled}}', target)
+        if out is None or out.returncode != 0:
+            return None
+        fields = out.stdout.strip().split("|")
+        if len(fields) != 4 or fields[0] != self.nonce:
+            return None
+        _nonce, running, code, oom = fields
+        return (None if running == "true" else int(code)), oom == "true"
+
+    def _remove(self) -> None:
+        """`rm -f` our container by ID (never a same-named stranger) until `ps` confirms it."""
+        found: str | bool | None = self.container_id or self._ours_exists()
         for _ in range(REMOVE_TRIES):
-            if exists is False:
+            if found is False:
                 self.removed = True
                 return
-            if exists:
-                _docker(self.docker_cmd, "rm", "-f", self.name)
+            if isinstance(found, str):
+                _docker(self.docker_cmd, "rm", "-f", found)
             else:
                 time.sleep(0.2)            # docker didn't answer; try again
-            exists = self._ours_exists()
-        self.removed = exists is False
-
-    def _exit_code_after_eof(self) -> int | None:
-        """The container's exit code once the CLI has exited (None if unknown/still running)."""
-        self._wait_client(2.0)
-        state = self._inspect_exit()
-        return state[0] if state else None
+            found = self._ours_exists()
+        self.removed = found is False
 
     def _wait_client(self, timeout: float) -> None:
         try:

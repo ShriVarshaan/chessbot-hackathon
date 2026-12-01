@@ -132,3 +132,36 @@ def test_clamp_exact_fit_does_not_warn():
 def test_clamp_rejects_impossible_values(requested, ncpu):
     with pytest.raises(ValueError):
         clamp_parallel(requested, ncpu)
+
+
+# --- memory-aware clamp (orchestrator ruling: 2 x 512 MiB per game, 1.5 GiB reserved) ------
+
+GIB = 1 << 30
+
+
+def test_clamp_by_memory_on_this_laptop():
+    n, warning = clamp_parallel(8, 14, mem_total_bytes=8064278528)   # 7.51 GiB Docker VM
+    assert n == 6
+    assert warning is not None and "memory" in warning and "6" in warning
+
+
+def test_clamp_memory_that_fits_does_not_warn():
+    assert clamp_parallel(4, 14, mem_total_bytes=16 * GIB) == (4, None)
+    # exactly 1.5 GiB + 4 x 1 GiB: still 4
+    assert clamp_parallel(4, 14, mem_total_bytes=int(5.5 * GIB)) == (4, None)
+
+
+def test_clamp_memory_one_byte_short_drops_a_game():
+    n, warning = clamp_parallel(4, 14, mem_total_bytes=int(5.5 * GIB) - 1)
+    assert n == 3 and "memory" in warning
+
+
+def test_clamp_cpu_still_binds_when_memory_is_plentiful():
+    n, warning = clamp_parallel(8, 5, mem_total_bytes=64 * GIB)
+    assert n == 4 and "CPU" in warning
+
+
+@pytest.mark.parametrize("mem", [0, int(2.4 * GIB)])
+def test_clamp_rejects_memory_that_fits_no_game(mem):
+    with pytest.raises(ValueError):
+        clamp_parallel(4, 14, mem_total_bytes=mem)

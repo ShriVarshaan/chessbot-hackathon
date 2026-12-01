@@ -22,13 +22,19 @@ import threading
 from harness.transport import InfraError
 
 MAX_PARALLEL = 8
+GAME_MEMORY = 2 * 512 * 2**20       # two containers per game, --memory=512m each
+MEMORY_RESERVE = 3 * 2**29          # 1.5 GiB for the host side: Docker, referee, display
 DOCKER_TIMEOUT = 30.0
 
 
 def available_cpus(docker_cmd: str = "docker") -> int:
     """vCPUs of the Docker engine (`docker info --format '{{.NCPU}}'`), not os.cpu_count()."""
+    return _docker_info_int(docker_cmd, "{{.NCPU}}", "CPU count")
+
+
+def _docker_info_int(docker_cmd: str, fmt: str, what: str) -> int:
     try:
-        proc = subprocess.run([docker_cmd, "info", "--format", "{{.NCPU}}"],
+        proc = subprocess.run([docker_cmd, "info", "--format", fmt],
                               capture_output=True, text=True, timeout=DOCKER_TIMEOUT)
     except (OSError, subprocess.SubprocessError) as exc:
         raise InfraError(f"docker info failed: {exc}") from exc
@@ -44,20 +50,38 @@ def available_cpus(docker_cmd: str = "docker") -> int:
     return ncpu
 
 
-def clamp_parallel(requested: int, ncpu: int) -> tuple[int, str | None]:
-    """Games to run at once: min(requested, ncpu - 1, 8), with a warning when that clamps.
+def available_memory(docker_cmd: str = "docker") -> int:
+    """Bytes of memory of the Docker engine (`docker info --format '{{.MemTotal}}'`)."""
+    return _docker_info_int(docker_cmd, "{{.MemTotal}}", "MemTotal")
 
-    Raises ValueError when nothing can run (requested < 1, or fewer than 2 CPUs).
+
+def clamp_parallel(requested: int, ncpu: int,
+                   mem_total_bytes: int | None = None) -> tuple[int, str | None]:
+    """Games to run at once, with a warning naming the reason when it clamps.
+
+    min(requested, ncpu - 1, 8, (mem_total - 1.5 GiB) // (2 x 512 MiB)); the memory term (an
+    approved deviation from the T07a brief) applies when `mem_total_bytes` is given: each game
+    runs two containers with a hard 512 MiB limit. Raises ValueError when nothing can run.
     """
     if requested < 1:
         raise ValueError(f"parallel must be at least 1, got {requested}")
     if ncpu < 2:
         raise ValueError(f"need at least 2 CPUs (1 for the host, 1 per game), Docker has {ncpu}")
-    n = min(requested, ncpu - 1, MAX_PARALLEL)
+    limits = [(ncpu - 1, f"Docker has {ncpu} CPUs and one is reserved for the host"),
+              (MAX_PARALLEL, f"the hard cap is {MAX_PARALLEL}")]
+    if mem_total_bytes is not None:
+        by_mem = (mem_total_bytes - MEMORY_RESERVE) // GAME_MEMORY
+        if by_mem < 1:
+            raise ValueError(f"Docker has {mem_total_bytes / 2**30:.2f} GiB of memory; a game "
+                             f"needs {GAME_MEMORY / 2**30:g} GiB plus a "
+                             f"{MEMORY_RESERVE / 2**30:g} GiB reserve")
+        limits.append((by_mem, f"Docker has {mem_total_bytes / 2**30:.2f} GiB of memory; each "
+                               f"game needs {GAME_MEMORY / 2**30:g} GiB (2 x 512 MiB) and "
+                               f"{MEMORY_RESERVE / 2**30:g} GiB stays reserved"))
+    n = min(requested, *(limit for limit, _ in limits))
     if n == requested:
         return n, None
-    why = (f"the hard cap is {MAX_PARALLEL}" if n == MAX_PARALLEL and ncpu - 1 > MAX_PARALLEL
-           else f"Docker has {ncpu} CPUs and one is reserved for the host")
+    why = next(reason for limit, reason in limits if limit == n)
     return n, f"parallel clamped from {requested} to {n}: {why}"
 
 

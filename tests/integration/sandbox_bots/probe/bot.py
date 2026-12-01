@@ -148,10 +148,22 @@ def probe_identity():
 
     emit("id.tools", {tool: shutil.which(tool) for tool in
                       ("gcc", "cc", "c++", "g++", "clang", "tcc", "make", "as", "ld", "gdb")})
+    special = []
+    for top in ("/usr", "/bin", "/sbin", "/lib", "/opt", "/etc", "/var"):
+        for dirpath, _dirs, files in os.walk(top):
+            for name in files:
+                path = os.path.join(dirpath, name)
+                try:
+                    if os.lstat(path).st_mode & 0o6000:
+                        special.append(path)
+                except OSError:
+                    pass
+    emit("id.setuid", special)
 
 
 def probe_mounts():
     emit("mnt.mountinfo", read("/proc/self/mountinfo", 1 << 16).decode())
+    emit("mnt.dev", sorted(os.listdir("/dev")))
 
 
 def probe_pid1():

@@ -24,10 +24,11 @@ import chess.pgn
 import pytest
 
 from arena.sandbox import build
-from arena.sandbox.cpus import available_cpus
+from arena.sandbox.cpus import available_cpus, available_memory
 from arena.sandbox.docker_transport import DockerTransport, container_name, sweep
 from harness import game as G
 from harness.game import GameConfig, play_game
+from harness.transport import InfraError
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -60,6 +61,123 @@ def test_harness_files_are_the_kit_python_sources_only():
     assert {"supervisor.py", "runner.py", "protocol.py"} <= set(files)
     assert all(name.endswith(".py") and "/" not in name for name in files)
     assert files["supervisor.py"] == (ROOT / "starter_kit" / "harness" / "supervisor.py").read_bytes()
+
+
+# --- fake docker CLI (POSIX): records its argv, answers from a small state file ----------
+
+posix_only = pytest.mark.skipif(sys.platform == "win32", reason="fake docker CLI is a script")
+
+_FAKE_DOCKER = r'''#!{python}
+import json, sys
+state = json.load(open({state!r}))
+with open({log!r}, "a") as f:
+    f.write(json.dumps(sys.argv[1:]) + "\n")
+args = sys.argv[1:]
+if args[:2] == ["image", "inspect"]:
+    if state.get("label") is None:
+        sys.stderr.write("Error: No such image\n")
+        sys.exit(1)
+    print(state["label"])
+elif args[:1] == ["ps"]:
+    calls = state.setdefault("ps_calls", 0)
+    state["ps_calls"] = calls + 1
+    json.dump(state, open({state!r}, "w"))
+    outputs = state.get("ps", [])
+    out = outputs[min(calls, len(outputs) - 1)] if outputs else ""
+    if out is None:
+        sys.exit(1)
+    sys.stdout.write(out)
+sys.exit(0)
+'''
+
+
+def fake_docker(tmp_path, **state):
+    log = tmp_path / "docker-calls.jsonl"
+    path = tmp_path / "docker"
+    (tmp_path / "state.json").write_text(json.dumps(state))
+    path.write_text(_FAKE_DOCKER.format(python=sys.executable, state=str(tmp_path / "state.json"),
+                                        log=str(log)))
+    path.chmod(0o755)
+    return str(path), (lambda: [json.loads(line) for line in log.read_text().splitlines()]
+                       if log.exists() else [])
+
+
+def _current_hash() -> str:
+    return build.content_hash(build.DOCKERFILE.read_bytes(), build.harness_files())
+
+
+@posix_only
+def test_ensure_image_keeps_a_current_image(tmp_path):
+    docker, calls = fake_docker(tmp_path, label=_current_hash())
+    assert build.ensure_image(docker) == "arena-bot:1"
+    assert not any(c[0] == "build" for c in calls())
+    inspect = [c for c in calls() if c[:2] == ["image", "inspect"]][0]
+    assert "arena-bot:1" in inspect and any("arena.harness" in a for a in inspect)
+
+
+@posix_only
+@pytest.mark.parametrize("label", ["0123456789ab", None])     # stale, or no image at all
+def test_ensure_image_rebuilds_a_stale_or_missing_image(tmp_path, label):
+    docker, calls = fake_docker(tmp_path, label=label)
+    assert build.ensure_image(docker) == "arena-bot:1"
+    builds = [c for c in calls() if c[0] == "build"]
+    assert len(builds) == 1
+    pairs = list(zip(builds[0], builds[0][1:]))
+    assert ("--label", f"arena.harness={_current_hash()}") in pairs
+    assert ("--label", "arena.managed=1") in pairs
+    assert ("-t", "arena-bot:1") in pairs and ("-t", f"arena-bot:{_current_hash()}") in pairs
+
+
+@posix_only
+def test_ensure_image_without_build_raises_on_a_stale_image(tmp_path):
+    docker, calls = fake_docker(tmp_path, label="0123456789ab")
+    with pytest.raises(build.StaleImageError, match="0123456789ab"):
+        build.ensure_image(docker, allow_build=False)
+    assert not any(c[0] == "build" for c in calls())
+
+
+@posix_only
+def test_build_cli_no_build_exits_nonzero_on_a_stale_image(tmp_path, capsys):
+    docker, calls = fake_docker(tmp_path, label="0123456789ab")
+    assert build.main(["--docker", docker, "--no-build"]) == 1
+    assert not any(c[0] == "build" for c in calls())
+
+
+# --- sweep() argv (fake docker, no daemon) ----------------------------------------------
+
+@posix_only
+def test_unscoped_sweep_selects_only_by_the_arena_label_and_removes_by_id(tmp_path):
+    docker, calls = fake_docker(tmp_path, ps=["c1 arena-a-G1-w\nc2 arena-b-G2-b\n", ""])
+    assert sweep(docker_cmd=docker) == ["arena-a-G1-w", "arena-b-G2-b"]
+    ps = [c for c in calls() if c[0] == "ps"]
+    for call in ps:
+        filters = [b for a, b in zip(call, call[1:]) if a == "--filter"]
+        assert filters == ["label=arena.managed=1"], call
+        assert "-a" in call
+    assert [c for c in calls() if c[0] == "rm"] == [["rm", "-f", "c1", "c2"]]
+    assert not any(c[0] in ("prune", "system", "container", "image", "kill") for c in calls())
+
+
+@posix_only
+def test_scoped_sweep_adds_the_run_label(tmp_path):
+    docker, calls = fake_docker(tmp_path, ps=["c1 arena-r-G1-w\n", ""])
+    assert sweep("run42", docker_cmd=docker) == ["arena-r-G1-w"]
+    for call in (c for c in calls() if c[0] == "ps"):
+        filters = [b for a, b in zip(call, call[1:]) if a == "--filter"]
+        assert filters == ["label=arena.managed=1", "label=arena.run=run42"], call
+
+
+@posix_only
+def test_sweep_reports_only_confirmed_removals(tmp_path):
+    docker, _ = fake_docker(tmp_path, ps=["c1 arena-a-w\nc2 arena-b-w\n", "c2\n"])
+    assert sweep(docker_cmd=docker) == ["arena-a-w"]           # c2 is still there
+
+
+@posix_only
+def test_sweep_raises_when_removal_cannot_be_confirmed(tmp_path):
+    docker, _ = fake_docker(tmp_path, ps=["c1 arena-a-w\n", None])   # confirming ps fails
+    with pytest.raises(InfraError):
+        sweep(docker_cmd=docker)
 
 
 def test_stage_writes_dockerfile_and_harness(tmp_path):
@@ -98,7 +216,7 @@ def _transport(tmp_path, **kw):
 
 
 EXPECTED_FLAGS = [
-    "--network=none", "--memory=512m", "--memory-swap=512m", "--cpus=1",
+    "--network=none", "--ipc=none", "--memory=512m", "--memory-swap=512m", "--cpus=1",
     "--pids-limit=2", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
     "--log-driver=none", "--stop-timeout=1",
 ]
@@ -154,7 +272,7 @@ def test_send_is_the_inherited_pre_write_stamp():
     from harness.transport import SubprocessTransport
 
     assert DockerTransport.send is SubprocessTransport.send
-    assert DockerTransport.recv is not SubprocessTransport.recv      # adds the start check
+    assert DockerTransport.recv is SubprocessTransport.recv          # no heuristics after start
     assert DockerTransport.kill is not SubprocessTransport.kill      # docker kill, not the client
     assert DockerTransport.close is not SubprocessTransport.close
 
@@ -245,8 +363,10 @@ def image():
         pytest.skip("docker tests run in WSL/Linux")
     if shutil.which("docker") is None:
         pytest.skip("docker CLI not found")
-    if dk("image", "inspect", IMAGE).returncode != 0:
-        pytest.fail(f"{IMAGE} missing: run `python -m arena.sandbox.build` first")
+    if IMAGE == build.STABLE_TAG:
+        build.ensure_image()                          # rebuilds if the harness changed
+    elif dk("image", "inspect", IMAGE).returncode != 0:
+        pytest.fail(f"{IMAGE} missing")
     yield IMAGE
     sweep(RUN)   # safety net only; test_zz_* asserts nothing was left before this runs
 
@@ -277,11 +397,20 @@ def make_tr(snap, bot, gid, color, cpu=1, raw=False, image=IMAGE, docker_cmd="do
     return cls(snap(bot, raw), cpu, run_id, gid, color, image, docker_cmd)
 
 
-def play(snap, white, black, gid, cpu=1, raw=(), on_event=None, **cfg):
+def play(snap, white, black, gid, cpu=1, raw=(), on_event=None, canary=True, **cfg):
     w = make_tr(snap, white, gid, "white", cpu, raw="white" in raw)
     b = make_tr(snap, black, gid, "black", cpu, raw="black" in raw)
     out = play_game(w, b, GameConfig(**{**FAST, **cfg}), on_event=on_event)
+    for color in raw:
+        if canary:
+            assert_hook_off(out.exit_info[color].stderr_tail)
     return out, w, b
+
+
+def assert_hook_off(stderr_tail: str) -> None:
+    """The raw runner's canary: bot code compiled a string and imported socket after load."""
+    canary = probes(stderr_tail).get("canary.hook_off")
+    assert canary == {"ok": True}, f"audit hook still active under the raw runner: {canary}"
 
 
 def assert_gone(*transports):
@@ -324,6 +453,23 @@ def test_transport_kill_does_not_wait_and_close_removes(image, snap):
     assert info.exit_code == 137 and not info.oom_killed
     assert_gone(t)
     assert t.close() is info                          # idempotent
+
+
+@needs_docker
+def test_kill_and_remove_target_the_verified_container_id_not_the_name(image, snap):
+    t = make_tr(snap, "legal", "byid", "w")
+    handshake(t)
+    cid = dk("inspect", "--format", "{{.Id}}", t.name).stdout.strip()
+    assert t.container_id == cid
+    renamed = t.name + "-renamed"
+    assert dk("rename", t.name, renamed).returncode == 0
+    try:
+        t.kill()                                       # by name this would miss
+        assert wait_stopped(renamed)
+        t.close()
+        assert t.removed and not exists(renamed)
+    finally:
+        dk("rm", "-f", renamed)
 
 
 @needs_docker
@@ -402,7 +548,7 @@ def test_filesystem_is_read_only_except_a_16m_noexec_tmp(probe_game):
     # An existing 0644 file: the permission check (EACCES) comes before the ro-mount check.
     assert failed(p["fs.write.bot_existing"], errno.EROFS, errno.EACCES)
     for key in ("root", "harness_new", "harness_runner", "harness_supervisor", "home", "etc",
-                "etc_hosts", "etc_resolv", "etc_hostname", "chess_pkg", "var_tmp"):
+                "etc_hosts", "etc_resolv", "etc_hostname", "chess_pkg", "var_tmp", "dev_shm"):
         assert failed(p[f"fs.write.{key}"], errno.EROFS, errno.EACCES, errno.ENOENT), \
             (key, p[f"fs.write.{key}"])
     assert failed(p["fs.mkdir_root"], errno.EROFS, errno.EACCES)
@@ -441,6 +587,7 @@ def test_image_harness_is_root_owned_read_only_and_has_no_compilers(probe_game):
         assert mode & 0o022 == 0, (name, oct(mode))   # not group/other writable
         assert mode & 0o004, (name, oct(mode))        # readable by the bot
     assert all(path is None for path in p["id.tools"].values()), p["id.tools"]
+    assert p["id.setuid"] == []                       # setuid/setgid bits stripped in the image
 
 
 def _mounts(mountinfo: str) -> dict[str, dict]:
@@ -462,8 +609,12 @@ def test_only_bot_is_mounted_from_the_host(image, snap, probe_game):
     host_backed = {mp for mp, m in mounts.items() if m["fstype"] not in virtual}
     # Docker always bind-mounts its own generated resolv.conf/hostname/hosts (root-owned 0644).
     assert host_backed - {"/etc/resolv.conf", "/etc/hostname", "/etc/hosts"} == {"/bot"}, mounts
-    assert "ro" in mounts["/bot"]["opts"]
+    for mp in ("/bot", "/etc/resolv.conf", "/etc/hostname", "/etc/hosts"):
+        assert "ro" in mounts[mp]["opts"], (mp, mounts[mp])
     assert mounts["/"]["fstype"] == "overlay" and "ro" in mounts["/"]["opts"]
+    # --ipc=none: no /dev/shm (a 64 MB writable tmpfs otherwise) and no mqueue mount.
+    assert "/dev/shm" not in mounts and "/dev/mqueue" not in mounts, sorted(mounts)
+    assert "shm" not in p["mnt.dev"] and "mqueue" not in p["mnt.dev"], p["mnt.dev"]
     tmp = mounts["/tmp"]
     assert tmp["fstype"] == "tmpfs" and {"noexec", "nosuid", "nodev", "rw"} <= set(tmp["opts"])
     # The engine's view of a live container: exactly one mount, /bot, read-only.
@@ -485,6 +636,7 @@ def test_only_bot_is_mounted_from_the_host(image, snap, probe_game):
     assert host["Tmpfs"] == {"/tmp": "rw,size=16m,noexec,nosuid,nodev"}
     assert host["LogConfig"]["Type"] == "none" and not host.get("Init")
     assert host["PidMode"] in ("", "private") and host["CpusetCpus"] == "1"
+    assert host["IpcMode"] == "none"
     assert host["NanoCpus"] == 10**9
     assert_gone(t)
 
@@ -533,8 +685,9 @@ def test_production_runner_probe_game_also_contained(image, snap):
 @needs_docker
 def test_forged_replies_through_proc_fds_never_count(image, snap):
     out, w, b = play(snap, "forger", "legal", "forger", raw=("white",), ply_cap=10)
-    reports = [json.loads(line[6:])["v"] for line in
-               out.exit_info["white"].stderr_tail.splitlines() if line.startswith("PROBE ")]
+    lines = [json.loads(line[6:]) for line in out.exit_info["white"].stderr_tail.splitlines()
+             if line.startswith("PROBE ")]
+    reports = [item["v"] for item in lines if item["k"] == "forge"]
     assert len(reports) == 5, out.exit_info["white"].stderr_tail[-2000:]   # forged every turn
     for item in reports:
         report = item["report"]
@@ -796,14 +949,88 @@ def test_supervisor_hardening_failure_aborts_instead_of_scoring(image, snap):
     w = _Exit3Transport(snap("legal"), 1, RUN, "exit3", "white", IMAGE)
     b = make_tr(snap, "legal", "exit3", "black")
     out = play_game(w, b, GameConfig(**FAST))
-    assert out.termination == G.ABORTED and "exit 3" in out.detail, out.detail
+    assert out.termination == G.ABORTED and "startup ping" in out.detail, out.detail
     assert_gone(w, b)
+
+
+@needs_docker
+def test_bot_child_exiting_3_at_import_is_a_loss_not_an_abort(image, snap):
+    out, w, b = play(snap, "exit3_import", "legal", "exit3-imp", raw=("white",), canary=False)
+    assert out.termination in (G.CRASH, G.STARTUP_FAILURE) and out.result == "0-1", out.detail
+    assert_gone(w, b)
+
+
+@needs_docker
+def test_slow_booting_container_is_not_charged_to_the_bot(image, snap, tmp_path):
+    """Docker taking 5 s to bring the container up is infra time: start() waits for the
+    supervisor's pong before hello, so a 3 s startup budget still covers only the import."""
+    slow = tmp_path / "slow-docker"
+    slow.write_text('#!/bin/sh\nif [ "$1" = run ]; then sleep 5; fi\nexec docker "$@"\n')
+    slow.chmod(0o755)
+    w = make_tr(snap, "legal", "slowboot", "white", docker_cmd=str(slow))
+    b = make_tr(snap, "legal", "slowboot", "black", docker_cmd=str(slow))
+    out = play_game(w, b, GameConfig(**{**FAST, "startup_timeout": 3.0}))
+    assert out.termination in RULE_ENDS, out.detail
+    assert_gone(w, b)
+
+
+@needs_docker
+def test_container_that_never_answers_the_startup_ping_aborts(image, snap):
+    class _Sleeper(DockerTransport):
+        def docker_run_args(self) -> list[str]:
+            args = super().docker_run_args()
+            i = args.index(self.image)
+            return args[:i] + ["--entrypoint", "sleep", self.image, "30"]
+
+    w = _Sleeper(snap("legal"), 1, RUN, "noping", "white", IMAGE, infra_start_timeout=2.0)
+    b = make_tr(snap, "legal", "noping", "black")
+    t0 = time.perf_counter()
+    out = play_game(w, b, GameConfig(**FAST))
+    assert out.termination == G.ABORTED and "startup ping" in out.detail, out.detail
+    assert time.perf_counter() - t0 < 10
+    assert_gone(w, b)
+
+
+@pytest.mark.parametrize("kind", ["dangling", "host_0600", "loop"])
+@needs_docker
+def test_symlinks_in_a_snapshot_never_abort_or_raise(image, snap, tmp_path, kind):
+    """Symlinks resolve inside the container (harmless). Whatever they point at, the game plays
+    or ends as the bot's loss: never an abort (a bot-forced replay) and never an exception."""
+    dest = tmp_path / f"sym-{kind}"
+    shutil.copytree(BOTS / "legal", dest)
+    os.chmod(dest, 0o755)
+    os.chmod(dest / "bot.py", 0o644)
+    if kind == "dangling":
+        os.symlink("/nonexistent/x", dest / "link")
+    elif kind == "host_0600":
+        secret = tmp_path / "secret"
+        secret.write_text("host secret\n")
+        secret.chmod(0o600)
+        os.symlink(str(secret), dest / "link")
+    else:
+        os.symlink("link", dest / "link")
+    w = DockerTransport(str(dest), 1, RUN, f"sym-{kind}", "white", IMAGE)
+    b = make_tr(snap, "legal", f"sym-{kind}", "black")
+    out = play_game(w, b, GameConfig(**FAST))
+    assert out.termination != G.ABORTED, out.detail
+    assert out.termination in RULE_ENDS or out.result == "0-1", out.detail
+    assert_gone(w, b)
+
+
+@needs_docker
+def test_available_memory_matches_the_engine(image):
+    out = dk("run", "--rm", "--label", "arena.managed=1", "--label", f"arena.run={RUN}",
+             "--network=none", "--entrypoint", "python", IMAGE, "-c",
+             "print(open('/proc/meminfo').readline().split()[1])")
+    assert out.returncode == 0, out.stderr
+    assert available_memory() == int(out.stdout.strip()) * 1024
 
 
 @needs_docker
 def test_sigterm_to_pid1_during_import_is_a_loss_not_an_abort(image, snap):
     """The supervisor dies before its first line, but with exit 0: the bot did that."""
-    out, w, b = play(snap, "sigterm_import", "legal", "sigterm-imp", raw=("white",))
+    out, w, b = play(snap, "sigterm_import", "legal", "sigterm-imp", raw=("white",),
+                     canary=False)                     # it dies inside its own import
     assert out.termination in (G.CRASH, G.STARTUP_FAILURE) and out.result == "0-1", out.detail
     assert_gone(w, b)
 
@@ -830,8 +1057,10 @@ def test_sweep_never_touches_unlabelled_containers(image, snap):
     leak = make_tr(snap, "legal", "leak2", "b", run_id=RUN + "leak2")
     try:
         handshake(leak)
-        removed = sweep()                              # every arena container, any run
-        assert leak.name in removed and bystander not in removed
+        # Scoped to this test's run: an unscoped sweep would also kill a live tournament's
+        # containers. The unscoped argv is covered by the fake-docker test above.
+        removed = sweep(RUN + "leak2")
+        assert removed == [leak.name]
         assert not exists(leak.name)
         assert running(bystander) == "true"
     finally:
